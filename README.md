@@ -1,346 +1,97 @@
-# ai-orchestrator
+# Relay
 
-ai-orchestrator runs Claude Code (`claude -p`) and Codex (`codex exec`) as local subprocess workers to scope, plan, implement, review, and hand off code changes from your terminal.
+Start a chat, open a folder or create a project, and tell Gemini what you need. Relay keeps your messages, agent choices, progress, reviews and commits together in the native Mac app, Codex or a browser.
 
-`orch` is the main command. `aio` is available as a compatibility alias.
+Each chat has its own instructions and agent settings. Let Gemini choose automatically, or select the builder and reviewer yourself. Choose each provider's model and supported reasoning level from your signed-in clients' current choices. Relay enforces independent review and runs approved checks before committing each change.
 
-## Requirements
+**[Read the user guide](docs/USER_GUIDE.md)** for conversations, projects, chat settings, longer work and recovery.
 
-- Python 3.11+
-- Git 2.20+
-- Node.js 18+ for installing the vendor CLIs
-- Claude Code installed and authenticated
-- Codex CLI installed and authenticated
+## Install from this checkout
 
-Official setup references:
+Requires Python 3.11+, Git, and signed-in official `agy`, `codex` and `claude` clients. Node.js is needed only for frontend development; use Node 24 LTS, version 24.15 or newer.
 
-- [Claude Code setup](https://docs.anthropic.com/en/docs/claude-code/getting-started)
-- [Codex CLI getting started](https://help.openai.com/en/articles/11096431-openai-codex-ci-getting-started)
-- [Codex CLI sign-in with ChatGPT](https://help.openai.com/en/articles/11381614-codex-cli-and-sign-in-withgpt)
-
-## Quick Start
-
-### New machine setup (macOS)
-
-Install the base tools first:
-
-```bash
-brew install git python@3.11 pipx node
-pipx ensurepath
-exec zsh -l
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -e '.[dev]'
+.venv/bin/orch doctor
+.venv/bin/orch install-service
+.venv/bin/orch projects add /absolute/path/to/repo --name MyProject
+.venv/bin/orch open
 ```
 
-Install and authenticate the vendor CLIs:
+`install-service` installs a per-user macOS LaunchAgent. On other systems, run `orch serve` with your service manager. Work and conversation state are stored outside the source checkout. The execution host must be awake and online for its workers to run. On macOS, run `.venv/bin/orch install-app` to install Relay in /Applications, then open Relay from Finder.
 
-```bash
-npm install -g @anthropic-ai/claude-code
-npm install -g @openai/codex
+Use [examples/harness-config.toml](examples/harness-config.toml) for global roles and policies. Save your chosen configuration as `~/Library/Application Support/ai-orchestrator/harness/config.toml` on macOS. Project-specific checks and acceptance requirements belong in the repository's `.harness.toml`; see [examples/project-harness.toml](examples/project-harness.toml).
 
-claude login
-codex --login
+## Use from Codex
+
+Install the private local plugin using [integrations/codex/README.md](integrations/codex/README.md). It connects the existing daemon and adds the **Relay** workspace entrypoint. Its internal plugin identifier is retained so existing installations and saved work continue to connect. Once installed, open:
+
+```text
+codex://plugins/ai-harness@henrique-harness/app/harness_open_workspace
 ```
 
-### Install ai-orchestrator
+On macOS, pass that URL to `open`. Run `orch open` to use the same workspace in your local browser.
 
-Choose one install mode. If you just want to use the tool, start with PyPI. If you want `orch update` to pull directly from a local clone of this repo, use Source checkout.
+Inside Relay, use its **Gemini** message box and **Send** button. Messages go directly to the configured Google coordinator. The floating Codex **New chat / Do anything** composer belongs to the host app and uses its selected OpenAI model. Relay reserves the host's supplied safe area so the two controls do not overlap. Closing Relay does not cancel its work.
 
-**PyPI**: simplest if you just want to use the tool.
+For a CLI-only connection, the stdio bridge can also be registered directly with `codex mcp add`. Avoid enabling both registrations for the same application.
 
-```bash
-pipx install ai-orchestrator
+## Use from Gemini
+
+The server implements an HTTPS MCP endpoint with OAuth, PKCE and local owner approval. A public HTTPS transport must first be configured to forward to the local daemon while preserving the original Host header. Gemini developer-mode availability and Google's acceptance of the integration must be verified for the account.
+
+Start or install the service with `--public-url https://YOUR-HOSTNAME`, then connect Gemini to `https://YOUR-HOSTNAME/mcp`. Approve the matching request in the local harness. Public access cannot register local folders or approve connections. This shares harness tasks and evidence, not the native conversation history of Codex or Gemini.
+
+After connecting, select **AI Harness** in Gemini and ask it to list registered projects. Check the returned tool result before starting work. OAuth connection and tool discovery alone do not confirm that the selected Gemini model will invoke the tools.
+
+[Google's current requirements](https://support.google.com/gemini/answer/17209137?hl=en) include being 18 or over and in the US, a personal Google Account, English, and History enabled. See [Developer Mode](https://developers.google.com/connected-apps/mcp/dev-mode/usage) for schema synchronisation and tool-call debugging.
+
+## Everyday workflow
+
+1. Select **New chat**, then open a folder, create a project or choose a recent project beside the message box.
+2. Talk to Gemini. Ask a question or describe a change in the same conversation. There is no separate work-starting form. Optional chat settings control this conversation's agent choices and instructions.
+3. Relay creates an isolated Git worktree, calls each step's builder, runs approved checks and obtains another provider's review.
+4. Failed checks or reviews lead to bounded repair attempts. Missing access, authentication or required evidence blocks progress visibly.
+5. Each completed increment becomes a commit. Use **Apply changes** to fast-forward a clean, unchanged source branch.
+
+You can ask for status, steer running work, stop or resume it. The controller preserves the task, branch, evidence and exact vendor sessions. It does not silently push or deploy code.
+
+Recent chats span projects. Switching chats does not stop other work. Different repositories can run concurrently up to the configured limit; additional work waits for a slot. Only one unfinished run owns a repository at a time.
+
+## Routing knowledge
+
+Chat settings are independent of global provider knowledge. Advanced provider guidance stores sources, dates and factual observations from saved run receipts. The coordinator considers that evidence in automatic mode; explicit chat choices are enforced by the controller. Run counts are not quality rankings.
+
+Each run saves the chat settings, knowledge revision, chosen pairings and reasons used for its plan. Changes affect future work; they do not silently reroute an active implementation. Owner controls are available in the local browser and Codex panel and are not exposed through the remote Gemini connection.
+
+## Useful commands
+
+```sh
 orch doctor
-```
-
-**Source checkout**: best if you want the latest repo changes and `orch update` to pull from this clone.
-
-```bash
-git clone https://github.com/hikkgomes/ai-orchestrator.git
-cd ai-orchestrator
-scripts/install.sh
-```
-
-**Editable**: best if you are developing `ai-orchestrator` itself.
-
-```bash
-git clone https://github.com/hikkgomes/ai-orchestrator.git
-cd ai-orchestrator
-scripts/install.sh --editable
-```
-
-The Unix install scripts run `orch doctor` at the end and write install metadata used by `orch update`.
-
-Source installs on Unix use the platform wrapper:
-
-- macOS: `scripts/install-macos.sh`
-- Linux: `scripts/install-linux.sh`
-- Windows: `pwsh -File scripts/install-windows.ps1`
-
-### Set up a project repo
-
-Installing the CLI makes `orch` available on your machine. You still need to initialize each repository where you want to use it.
-
-```bash
-cd /path/to/project
-orch init
-orch doctor
-```
-
-Optional shell integration:
-
-```bash
-orch install-shell
-```
-
-### Update later
-
-Update the CLI itself:
-
-```bash
-orch update
-```
-
-Then refresh each project repo you use:
-
-```bash
-cd /path/to/project
-orch sync
-orch doctor
-```
-
-If you want to refresh scaffolded repo files such as `aio.toml` or `workflows/default.yaml`, run:
-
-```bash
-orch init --force
-```
-
-Use `--force` carefully. It rewrites scaffolded files in the current repo.
-
-## What `update`, `init`, and `sync` mean
-
-- `orch update`: updates the CLI installed on your machine. It uses the current install mode automatically.
-- `orch init`: bootstraps centralized project config/workflow/reviewer artifacts for the current repo.
-- `orch sync`: refreshes centralized reviewer config and rules. It does not rewrite your repository files.
-- `orch install-shell`: installs shell completion and the `aio` alias.
-
-## Daily Use
-
-Start a run:
-
-```bash
-orch
-orch new "Add a health check endpoint to the API"
-```
-
-Running `orch` with no subcommand opens the interactive shell. `orch new` and
-`orch run` drive approval gates inline by default. Use `--detach` or
-`--no-interactive` if you want the command to return at the next pause.
-
-Skip scoping if the task is already precise:
-
-```bash
-orch new "Fix the off-by-one in pagination" --skip-scoping
-orch new "Apply this small patch" --skip-planning
-orch new "Review this change" --start-at reviewing
-orch execute plan.json
-orch execute "Make the small edit" --no-review
-orch review
-orch analysis "Compare the migration options"
-orch auto "Implement and iterate without approval gates"
-```
-
-Common commands:
-
-```bash
+orch projects list
+orch chat --project MyProject
 orch status
-orch status latest
-orch status <run-id> --watch
-orch logs <run-id>
-orch logs <run-id> 3
-orch show latest plan
-orch approve latest plan
-orch approve <run-prefix> plan
-orch reject <run-id> plan --reason "Split step 3 into smaller pieces"
-orch reject <run-id> plan --full --reason "Do not continue"
-orch reject <run-id> scope --reason "I mean the REST API, not the GraphQL one"
-orch resume <run-id>
-orch sessions
-orch continue <analysis-session-id> "Follow-up question"
-orch sync
-orch update
-orch config
-orch clean
-orch clean --all
+orch task TASK_ID
+orch events --task TASK_ID
+orch steer TASK_ID 'Keep the existing public API'
+orch cancel TASK_ID
+orch resume TASK_ID
+orch integrate TASK_ID
+orch uninstall-service
 ```
 
-`orch run` is also available and starts a new run like `orch new`.
-
-## How It Works
-
-`orch` drives work through this pipeline:
-
-```
-SCOPING(debate) -> PLANNING(session) -> APPROVAL_PLAN -> EXECUTING
-                         ^                    |
-                         |                    +-- request changes
-                         +---- incremental fixes <---- REVIEWING(debate)
-                                                          |
-                                                          v
-                                                       MERGING -> DONE
-```
-
-Phase summary:
-
-1. Scoping: Claude and Codex scope independently, then run a bounded 3-6 prompt debate that produces a canonical `scope.md`.
-2. Planning: Claude generates a step-by-step plan and resumes the same session on change-request feedback.
-3. Plan approval: you approve, request changes with comments, or reject and terminate.
-4. Execution: Codex or Claude implements the approved plan in one session.
-5. Review: Claude reviews the resulting diff, Codex performs an independent cross-check, and Claude Opus/max makes the final call if they disagree.
-6. Handoff: `orch` stages the final diff and prints suggested git commands. It does not auto-commit for you.
-
-The review phase can also use non-model evidence:
-
-- heuristic findings from the bundled reviewer scanner
-- repo-aware context from centralized reviewer config
-
-## VS Code
-
-`orch` works fine in the VS Code integrated terminal.
-
-Typical flow:
-
-```bash
-# Terminal 1
-orch new "Implement user authentication with JWT"
-
-# Terminal 2
-orch status <run-id> --watch
-```
-
-If you prefer the older multi-terminal flow where the first command returns at
-approval gates, run `orch new --detach "Implement user authentication with JWT"`.
-
-When the run finishes, the staged changes land in your working tree and VS Code picks them up normally.
-
-## Workspace Mode
-
-A workspace is a parent directory that is not itself a git repo but contains multiple git repos such as `frontend/` and `backend/`.
-
-- `orch init` auto-detects git subdirectories and writes `[workspace] repos = [...]` into `aio.toml`.
-- Workspace runs operate from the workspace root and can touch multiple repos in one run.
-- Workspace runs do not create worktrees; changes are applied in place.
-- At the end of the run, `orch` prints per-repo `git add`, `git commit`, and `git push` suggestions instead of committing for you.
-- Workspace runs may build on existing uncommitted changes; the orchestrator does not discard them mid-flow.
-
-## Configuration
-
-Repo-local configuration lives in `aio.toml`. Use `orch config` to see the effective merged config.
-
-Minimal example:
-
-```toml
-[routing]
-planner = "claude"
-worker = "codex"
-reviewer = "claude"
-scoper = "claude"
-
-[routing.phases.planning]
-model_simple = "claude-sonnet-4-6"
-model_moderate = "claude-sonnet-4-6"
-model_complex = "claude-opus-4-6"
-model_architectural = "claude-opus-4-6"
-model_extramax = "claude-opus-4-6"
-
-[routing.phases.executing]
-model_simple = "gpt-5.4-mini"
-model_moderate = "gpt-5.3-codex"
-model_complex = "gpt-5.3-codex"
-model_architectural = "gpt-5.4"
-model_extramax = "gpt-5.4"
-
-[scoping]
-enabled = true
-codex_model_light = "gpt-5.4-mini"
-codex_model = "gpt-5.4"
-
-[sessions]
-enable_planning_resume = true
-enable_review_resume = true
-
-[debate]
-escalated_claude_model = "claude-opus-4-6"
-escalated_claude_effort = "xhigh"
-escalated_codex_effort = "high"
-review_codex_model = "gpt-5.4"
-
-[orchestrator]
-max_retries = 3
-watchdog_timeout = 3600
-```
-
-Notes:
-
-- Complexity-based effort selection is built in.
-- Per-phase overrides in `[routing.phases.*]` win over complexity defaults.
-- Global rework/replan loop limits have been removed. Plan change-request and fix-planning loops are operator-driven.
-- `watchdog_timeout` is a global hung-process safety net, not a per-phase runtime budget.
-
-## Repo Files and Runtime Artifacts
-
-`orch init` creates or updates:
-
-- `aio.toml`
-- `workflows/default.yaml`
-- project reviewer config and rules under centralized storage
-
-Runtime artifacts are now stored outside the repository in a centralized user-data directory.  
-Project-specific runtime path:
-
-- macOS: `~/Library/Application Support/ai-orchestrator/projects/<repo>-<hash>/`
-- Linux: `~/.local/share/ai-orchestrator/projects/<repo>-<hash>/` (or `$XDG_DATA_HOME/ai-orchestrator/projects/...`)
-- Windows: `%LOCALAPPDATA%\\ai-orchestrator\\projects\\<repo>-<hash>\\`
-
-Reviewer artifacts are also centralized under the project runtime directory.
-
-## Reviewer Setup
-
-Reviewer heuristics run automatically during the review phase, even without extra setup. Centralized reviewer files make those reviews much more specific.
-
-- `review/config.json` stores detected stack, commands, architecture, and risk paths.
-- `review/rules.yaml` stores the bundled review categories used by the prompt.
-
-Use `orch sync` when you want to refresh those files while keeping curated notes and critical paths.
-
-If you only want to refresh the reviewer heuristics without running the broader repo setup flow, `orch review-analyze` is still available. `orch review-install --force` overwrites the reviewer config from scratch.
-
-## Doctor Checks
-
-`orch doctor` verifies:
-
-- Python version
-- Git availability and version
-- Claude CLI availability
-- Codex CLI availability
-- Write access to the centralized project runtime directory
-- Repo config presence and validity
+Uninstalling the service retains conversations and task worktrees. `aio` is an alternative command name. The old experimental CLI workflow has been superseded by this service and panel; old `init`, `sync`, `update` and interactive-shell instructions do not apply.
 
 ## Development
 
-```bash
-python3 -m pytest
-python3 -m pytest --cov=ai_orchestrator --cov-report=term-missing
-python3 -m ai_orchestrator.cli --help
+```sh
+.venv/bin/python -m pytest -q
+cd frontend
+npm ci
+npm run check
+npm test
+npm run build
 ```
 
-## More Documentation
-
-- [Architecture](docs/architecture.md)
-- [Workflow](docs/workflow.md)
-- [Design decisions](docs/design-decisions.md)
-- [Output contracts](docs/output-contracts.md)
-- [Install details](docs/install.md)
-- [Security](docs/security.md)
-
-## License
-
-MIT
+The build checks the final embedded JavaScript and writes the self-contained panel into the Python package. The frontend tests cover Markdown sanitisation, host layout insets, draft/chat separation, settings validation, project-bound actions and revision conflicts. See [docs/harness.md](docs/harness.md) for architecture, configuration, trust boundaries and recovery behaviour. `docs/legacy/` retains design notes and disabled presets from the previous CLI.

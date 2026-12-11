@@ -1,0 +1,21 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "ai-harness",
+  "version": "1.3.0",
+  "description": "Chat with Gemini and work with your coding agents, with settings for each conversation.",
+  "extensions": {
+    "com.openai": {
+      "requires_local_executor": true,
+      "interface": {
+        "displayName": "Relay",
+        "shortDescription": "Your projects and coding agents, in one chat",
+        "longDescription": "Open a folder or create a project, then tell Gemini what you need. Choose providers, available models, reasoning and instructions for each chat, or let Gemini assign the work. Follow changes, reviews and saved commits in the conversation, and return whenever you need.",
+        "category": "Productivity",
+        "capabilities": ["Read", "Write"],
+        "brandColor": "#A78BFA",
+        "composerIcon": "./assets/relay.png",
+        "logo": "./assets/relay.png"
+      }
+    }
+  }
+}

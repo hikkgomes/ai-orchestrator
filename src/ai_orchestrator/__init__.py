@@ -1,4 +1,4 @@
-"""ai-orchestrator: local orchestrator for Claude Code and Codex subprocesses."""
+"""Persistent controller for subscription-backed development agents."""
 
 from importlib.metadata import PackageNotFoundError, version
 

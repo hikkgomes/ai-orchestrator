@@ -1,0 +1,763 @@
+"""The selected session keeps exact replies, optional stages and durable waits."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+from pathlib import Path
+
+import pytest
+
+from ai_orchestrator.harness.config import ConfigError
+from ai_orchestrator.harness.controller import Controller, ControllerError
+from ai_orchestrator.harness.files import Attachments
+from ai_orchestrator.harness.providers import ProviderBlocked, ProviderResult
+from ai_orchestrator.harness.store import now
+from ai_orchestrator.harness.workspaces import candidate, git
+
+
+def repo(root: Path) -> Path:
+    root.mkdir()
+    for args in (("init", "-b", "main"), ("config", "user.name", "Relay Test"), ("config", "user.email", "relay@example.invalid")):
+        git(root, *args)
+    (root / "README.md").write_text("Fixture.\n")
+    git(root, "add", "--", "README.md")
+    git(root, "commit", "-m", "initial")
+    return root
+
+
+def decision(message="Continue.", action="continue", **values):
+    return {"message": message, "action": action, "implementer": None, "planner": None, "reviewers": [], "models": [], **values}
+
+
+def result(spec, request, data, session=None):
+    return ProviderResult(spec.provider, spec.model or "test-model", session or request.session_id or f"session-{spec.provider}-{request.role}", json.dumps(data), data, 0)
+
+
+def approved(request, message="The implementation meets the request."):
+    return {"verdict": "approved", "summary": message, "findings": [], "limitations": [], "reviewed_files": list(candidate(request.cwd).files)}
+
+
+async def setup(tmp_path, runner, extra=""):
+    configuration = tmp_path / "config.toml"
+    configuration.write_text('[validation]\ndiscover = false\n' + extra)
+    controller = Controller(tmp_path / "data", configuration, runner=runner)
+    await controller.start()
+    project = controller.register_project(str(repo(tmp_path / "project")))
+    return controller, project
+
+
+@pytest.mark.parametrize("fresh", [False, True])
+def test_original_plan_reaches_implementation_and_same_reviewer_unless_fresh(tmp_path, fresh):
+    calls = []
+    plan = "Keep input order.\n\nUse the existing parser exactly as it is.\n"
+    implementation = "The parser now handles empty input.\n\nThe stored order is unchanged.\n"
+
+    async def runner(spec, request, **kwargs):
+        calls.append((spec, request))
+        if request.role == "planner":
+            return result(spec, request, {"status": "ready", "message": plan}, "astra-original")
+        if request.role == "coordinator":
+            assert request.prompt.startswith(plan)
+            return result(spec, request, decision("The plan meets the request. Proceed."))
+        if request.role == "implementer":
+            assert request.prompt.startswith(plan + "\n\nImplement this plan.")
+            (request.cwd / "parser.txt").write_text("preserved order\n")
+            return result(spec, request, {"status": "complete", "summary": implementation, "issues": []})
+        assert request.prompt.startswith(implementation)
+        assert request.session_id == (None if fresh else "astra-original")
+        if fresh:
+            assert plan not in request.prompt
+        return result(spec, request, approved(request))
+
+    async def scenario():
+        controller, project = await setup(tmp_path, runner)
+        try:
+            task = await controller.start_task(project["id"], "Handle empty input and keep order", [{"title": "Parser", "planner": "codex", "implementer": "claude", "reviewers": ["codex"], "independent_review": fresh}])
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == "ready", saved["error"]
+            assert [request.role for _, request in calls] == ["planner", "coordinator", "implementer", "reviewer"]
+            replies = [row for row in saved["discussion"] if row["direction"] == "received"]
+            assert replies[0]["content"] == plan
+            assert replies[2]["content"] == implementation
+            assert saved["units"][0]["plan"] == plan
+            assert saved["units"][0]["attempt_limit"] is None
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("fresh_review", [False, True])
+def test_workers_receive_exact_source_request_and_real_attachments_once(tmp_path, fresh_review):
+    original = "  Import this file.\n\nKeep duplicate rows and preserve their original order.\n"
+    content = b"id,label\n4,first\n4,second\n"
+    source = None
+    implementations = 0
+    reviews = 0
+
+    async def runner(spec, request, **kwargs):
+        nonlocal implementations, reviews
+        if request.role == "coordinator":
+            if request.schema and "units" in request.schema.get("properties", {}):
+                # The transport must retain the user's constraints even if
+                # the coordinator's task description omits them.
+                return result(spec, request, {"reply": "I’ll implement the importer.", "action": "start_task", "goal": "Implement an importer", "task_id": "", "units": [{"title": "Importer", "instructions": "Add import support", "complexity": "standard", "files": [], "checks": [], "implementer": "claude", "planner": "codex", "reviewers": ["codex"], "independent_review": fresh_review, "routing_reason": "Plan and review the importer."}]})
+            if request.schema:
+                return result(spec, request, decision())
+            return ProviderResult(spec.provider, spec.model or "test-model", request.session_id, "The importer is ready.", None, 0)
+        if request.session_id is None:
+            assert "Original user request:\n" + original in request.prompt
+            assert source["path"] in request.prompt
+            assert Path(source["path"]).read_bytes() == content
+        else:
+            assert "Original user request:" not in request.prompt
+            assert source["path"] not in request.prompt
+        if request.role == "planner":
+            return result(spec, request, {"status": "ready", "message": "Use the existing parser."}, "source-planner")
+        if request.role == "implementer":
+            implementations += 1
+            (request.cwd / "importer.txt").write_text("complete\n" if implementations == 2 else "partial\n")
+            return result(spec, request, {"status": "complete", "summary": "The importer is implemented.", "issues": []})
+        reviews += 1
+        data = approved(request)
+        if reviews == 1:
+            assert request.session_id == (None if fresh_review else "source-planner")
+            data.update(verdict="changes_requested", summary="Complete the duplicate-row handling.", findings=["Complete the duplicate-row handling."])
+        return result(spec, request, data)
+
+    async def scenario():
+        nonlocal source
+        controller, project = await setup(tmp_path, runner)
+        try:
+            uploads = Attachments(controller.data_dir)
+            uploaded = uploads.upload("source.csv", base64.b64encode(content).decode(), "text/csv")
+            source = uploads.resolve(uploaded["id"])
+            chat = controller.create_conversation(project["id"])
+            message = await controller.send_message(chat["id"], original, "source-request", attachments=[source])
+            await controller.wait_idle()
+            task = controller.tasks(project["id"])[0]
+            assert task["status"] == "ready", task["error"]
+            assert task["routing"]["source_message"] == {"id": message["message_id"], "content": original, "attachments": [source]}
+            assert implementations == reviews == 2
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+def test_missing_source_attachment_blocks_worker_instead_of_claiming_access(tmp_path):
+    source = tmp_path / "source.txt"
+    source.write_text("Required source")
+    worker_calls = []
+
+    async def runner(spec, request, **kwargs):
+        if request.role == "coordinator" and request.schema is None:
+            return ProviderResult(spec.provider, spec.model or "test-model", request.session_id, "The source attachment is unavailable.", None, 0)
+        if request.role != "coordinator":
+            worker_calls.append(request)
+            raise AssertionError("A worker must not be sent an unreadable attachment.")
+        source.unlink()
+        return result(spec, request, {"reply": "I’ll use the attached source.", "action": "start_task", "goal": "Implement the source requirements", "task_id": "", "units": [{"title": "Source", "instructions": "Use the source", "complexity": "simple", "files": [], "checks": [], "implementer": "claude", "reviewers": [], "routing_reason": "Direct implementation."}]})
+
+    async def scenario():
+        controller, project = await setup(tmp_path, runner)
+        try:
+            chat = controller.create_conversation(project["id"])
+            await controller.send_message(chat["id"], "Use this source", "missing-source", attachments=[{"path": str(source), "name": source.name}])
+            await controller.wait_idle()
+            task = controller.tasks(project["id"])[0]
+            assert task["status"] == "blocked"
+            assert "source attachment is no longer readable" in task["error"]
+            assert worker_calls == []
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+def test_neon_can_skip_planning_and_review_but_cannot_skip_project_requirements(tmp_path):
+    calls = []
+
+    async def runner(spec, request, **kwargs):
+        calls.append(request.role)
+        (request.cwd / "change.txt").write_text("complete\n")
+        return result(spec, request, {"status": "complete", "summary": "Done.", "issues": []})
+
+    async def scenario():
+        controller, project = await setup(tmp_path, runner)
+        try:
+            task = await controller.start_task(project["id"], "Simple change", [{"title": "Small edit", "reviewers": [], "planner": None}])
+            await controller.wait_idle()
+            assert controller.task(task["id"])["status"] == "ready"
+            assert calls == ["implementer"]
+            (Path(project["path"]) / ".harness.toml").write_text('[routing]\nrequired_reviewers = ["codex"]\n')
+            with pytest.raises(ConfigError, match="requires review"):
+                controller.create_conversation(project["id"], settings={"routing": {"review": "none"}})
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+def test_implementation_and_reviewer_exchange_complete_disagreement_directly(tmp_path):
+    calls = []
+    review_count = 0
+    implementations = 0
+    criticism = "A map would remove duplicate keys.\n\nUse a map for this operation."
+    objection = "That would lose order and duplicates, which the request requires.\n\nCan we use a list instead?"
+    answer = "Yes. Keep the list and handle the empty case before iteration."
+
+    async def runner(spec, request, **kwargs):
+        nonlocal review_count, implementations
+        calls.append((spec, request))
+        if request.role == "implementer":
+            implementations += 1
+            if implementations == 2:
+                assert request.prompt.startswith(criticism)
+                return result(spec, request, {"status": "discuss", "summary": objection, "issues": []})
+            if implementations == 3:
+                assert request.prompt.startswith(answer)
+            (request.cwd / "parser.txt").write_text("list\n" if implementations == 3 else "unfinished\n")
+            return result(spec, request, {"status": "complete", "summary": "I kept the list.", "issues": []})
+        assert request.role == "reviewer"
+        review_count += 1
+        if review_count == 1:
+            data = approved(request, criticism)
+            data.update(verdict="changes_requested", findings=["Use a map for this operation."])
+        elif review_count == 2:
+            assert request.prompt.startswith(objection)
+            data = approved(request, answer)
+            data.update(verdict="changes_requested")
+        else:
+            data = approved(request)
+        return result(spec, request, data)
+
+    async def scenario():
+        controller, project = await setup(tmp_path, runner)
+        try:
+            task = await controller.start_task(project["id"], "Preserve order and duplicates", [{"title": "Parser", "reviewers": ["codex"]}])
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == "ready", saved["error"]
+            assert implementations == review_count == 3
+            assert not any(request.role == "coordinator" for _, request in calls)
+            assert all(request.session_id == "session-codex-reviewer" for _, request in calls if request.role == "reviewer" and request.session_id)
+            replies = [row["content"] for row in saved["discussion"] if row["direction"] == "received"]
+            assert criticism in replies and objection in replies and answer in replies
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("action", ["steer_task", "resume_task"])
+@pytest.mark.parametrize("finishing", [False, True])
+@pytest.mark.parametrize("attachment_only", [False, True])
+def test_chat_reply_to_required_input_is_saved_and_resumes_work(tmp_path, action, finishing, attachment_only):
+    implementations = 0
+    task_id = None
+    source = None
+    answer = "" if attachment_only else "  Keep records for 30 days.\n\nPreserve the existing export format.\n"
+
+    async def runner(spec, request, **kwargs):
+        nonlocal implementations
+        if request.role == "coordinator":
+            if request.schema and "units" in request.schema.get("properties", {}):
+                return result(spec, request, {"reply": "I’ll continue with that retention period.", "action": action, "goal": "", "task_id": task_id, "units": []})
+            if request.schema:
+                return result(spec, request, decision("How many days should records be retained?", "ask_user"))
+            return ProviderResult(spec.provider, spec.model or "test-model", request.session_id, "The requested retention period is implemented.", None, 0)
+        implementations += 1
+        if implementations == 1:
+            return result(spec, request, {"status": "blocked", "summary": "The required retention period is not specified.", "issues": []})
+        assert answer in request.prompt
+        assert source["path"] in request.prompt
+        assert Path(source["path"]).read_text() == "30 days; preserve the export format."
+        (request.cwd / "retention.txt").write_text("30 days\n")
+        return result(spec, request, {"status": "complete", "summary": "The retention period is implemented without changing the export format.", "issues": []})
+
+    async def scenario():
+        nonlocal task_id, source
+        controller, project = await setup(tmp_path, runner)
+        finish_previous = asyncio.Event()
+        try:
+            chat = controller.create_conversation(project["id"])
+            task = await controller.start_task(project["id"], "Implement record retention", [{"title": "Retention", "reviewers": []}], conversation_id=chat["id"])
+            task_id = task["id"]
+            await controller.wait_idle()
+            blocked = controller.task(task_id)
+            assert blocked["status"] == "blocked"
+            assert blocked["pending_action"]["kind"] == "input"
+
+            uploads = Attachments(controller.data_dir)
+            uploaded = uploads.upload("retention.txt", base64.b64encode(b"30 days; preserve the export format.").decode(), "text/plain")
+            source = uploads.resolve(uploaded["id"])
+            if finishing:
+                # The worker is blocked, but its final explanation/cleanup can
+                # still be running when the user's reply arrives.
+                previous = asyncio.create_task(finish_previous.wait())
+                controller._jobs[task_id] = previous
+                previous.add_done_callback(lambda _: controller._finished(task_id))
+            sent = await controller.send_message(chat["id"], answer, "retention-answer", attachments=[source])
+            if finishing:
+                for _ in range(100):
+                    status = controller.store.one("SELECT status FROM messages WHERE id=?", (sent["message_id"],))["status"]
+                    if status == "completed":
+                        break
+                    await asyncio.sleep(.01)
+                assert status == "completed"
+                assert controller.task(task_id)["status"] == "queued"
+                assert implementations == 1
+                finish_previous.set()
+            await controller.wait_idle()
+            finished = controller.task(task_id)
+            assert finished["status"] == "ready", finished["error"]
+            assert finished["pending_action"] is None
+            assert [row["message"] for row in finished["steering"]] == [answer]
+            assert finished["routing"]["steering_attachments"] == {str(finished["steering"][0]["id"]): [source]}
+            assert implementations == 2
+        finally:
+            finish_previous.set()
+            await controller.close()
+    asyncio.run(scenario())
+
+
+def test_planner_receives_user_answer_when_its_question_is_resumed(tmp_path):
+    plans = 0
+    task_id = None
+    source = None
+    answer = "Use the existing CSV format, including duplicate rows."
+
+    async def runner(spec, request, **kwargs):
+        nonlocal plans
+        if request.role == "planner":
+            plans += 1
+            if plans == 1:
+                return result(spec, request, {"status": "discuss", "message": "Which import format should this plan support?"})
+            assert answer in request.prompt
+            assert source["path"] in request.prompt
+            assert Path(source["path"]).read_text() == "id\n4\n4\n"
+            assert request.session_id == "session-codex-planner"
+            return result(spec, request, {"status": "ready", "message": "Keep the existing CSV format and preserve duplicate rows."})
+        if request.role == "coordinator":
+            if request.schema and "units" in request.schema.get("properties", {}):
+                return result(spec, request, {"reply": "I’ll continue with the CSV format.", "action": "resume_task", "goal": "", "task_id": task_id, "units": []})
+            if request.schema:
+                return result(spec, request, decision("Which import format should be supported?", "ask_user") if plans == 1 else decision())
+            return ProviderResult(spec.provider, spec.model or "test-model", request.session_id, "CSV support is ready.", None, 0)
+        assert source["path"] in request.prompt
+        if request.role == "reviewer":
+            return result(spec, request, approved(request))
+        (request.cwd / "format.txt").write_text("CSV, preserving duplicates\n")
+        return result(spec, request, {"status": "complete", "summary": "The existing CSV format is supported.", "issues": []})
+
+    async def scenario():
+        nonlocal task_id, source
+        controller, project = await setup(tmp_path, runner)
+        try:
+            chat = controller.create_conversation(project["id"])
+            task = await controller.start_task(project["id"], "Implement import support", [{"title": "Import", "planner": "codex", "implementer": "claude", "reviewers": ["codex"]}], conversation_id=chat["id"])
+            task_id = task["id"]
+            await controller.wait_idle()
+            assert controller.task(task_id)["pending_action"]["kind"] == "input"
+            uploads = Attachments(controller.data_dir)
+            uploaded = uploads.upload("format.csv", base64.b64encode(b"id\n4\n4\n").decode(), "text/csv")
+            source = uploads.resolve(uploaded["id"])
+            await controller.send_message(chat["id"], answer, "format-answer", attachments=[source])
+            await controller.wait_idle()
+            finished = controller.task(task_id)
+            assert finished["status"] == "ready", finished["error"]
+            assert plans == 2
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+def test_repair_budget_is_a_consultation_checkpoint_not_a_hard_stop(tmp_path):
+    implementations = 0
+    consultations = 0
+
+    async def runner(spec, request, **kwargs):
+        nonlocal implementations, consultations
+        if request.role == "coordinator":
+            consultations += 1
+            assert "Validation result:" in request.prompt
+            return result(spec, request, decision("Correct the failed behaviour and continue."))
+        implementations += 1
+        (request.cwd / "state.txt").write_text("ready" if implementations == 3 else f"attempt-{implementations}")
+        return result(spec, request, {"status": "complete", "summary": "Updated the behaviour.", "issues": []})
+
+    async def scenario():
+        import sys
+        checks = '\n[[validation.checks]]\nargv = ' + json.dumps([sys.executable, "-c", "from pathlib import Path; assert Path('state.txt').read_text() == 'ready'"]) + '\n[policy]\nmax_repairs = 0\n'
+        controller, project = await setup(tmp_path, runner, checks)
+        try:
+            task = await controller.start_task(project["id"], "Reach the required behaviour", [{"title": "Change", "reviewers": []}])
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == "ready", saved["error"]
+            assert saved["units"][0]["attempts"] == 3
+            assert consultations == 2
+            assert len([row for row in saved["receipts"] if row["kind"] == "commit"]) == 1
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+def test_quota_wait_keeps_original_sessions_and_automatically_retries(tmp_path):
+    calls = []
+    available = False
+
+    async def runner(spec, request, **kwargs):
+        calls.append((spec, request))
+        if request.role == "coordinator":
+            return result(spec, request, decision("This review needs the selected model. Wait.", "wait"))
+        if request.role == "implementer":
+            (request.cwd / "done.txt").write_text("done\n")
+            return result(spec, request, {"status": "complete", "summary": "Implemented.", "issues": []})
+        if not available:
+            raise ProviderBlocked("Usage limit reached", provider=spec.provider, session_id="saved-review")
+        assert request.session_id == "saved-review"
+        return result(spec, request, approved(request))
+
+    async def scenario():
+        nonlocal available
+        controller, project = await setup(tmp_path, runner)
+        try:
+            task = await controller.start_task(project["id"], "Keep the required review")
+            await controller.wait_idle()
+            waiting = controller.task(task["id"])
+            assert waiting["status"] == "waiting_for_quota"
+            assert waiting["pending_action"]["retry_kind"] == "availability_check"
+            assert not [row for row in waiting["receipts"] if row["kind"] == "commit"]
+            available = True
+            controller._queue_retry(task["id"], now())
+            for _ in range(100):
+                await asyncio.sleep(0.01)
+                if controller.task(task["id"])["status"] == "ready":
+                    break
+            saved = controller.task(task["id"])
+            assert saved["status"] == "ready", saved["error"]
+            assert saved["pending_action"] is None
+            assert len([request for _, request in calls if request.role == "implementer"]) == 1
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+def test_projectless_chat_attachment_and_prompt_overrides_preserve_original_message(tmp_path):
+    calls = []
+
+    async def runner(spec, request, **kwargs):
+        calls.append(request)
+        return result(spec, request, {"reply": "Here is the research.", "action": "none", "goal": "", "task_id": "", "units": []})
+
+    async def scenario():
+        controller, project = await setup(tmp_path, runner)
+        try:
+            chat = controller.create_conversation(settings={"instructions": "Session default"})
+            attachment = tmp_path / "reference.txt"
+            attachment.write_text("Source material")
+            original = "  Explore this option.\n\nKeep this wording.\n"
+            selected = {"instructions": "This message only", "routing": {"planning": "never", "review": "none"}}
+            await controller.send_message(chat["id"], original, "first", prompt_overrides=selected, attachments=[{"path": str(attachment), "name": "reference.txt"}])
+            await controller.wait_idle()
+            saved = controller.conversation(chat["id"])
+            assert saved["project_id"] is None
+            assert saved["messages"][0]["content"] == original
+            assert saved["messages"][0]["attachments"][0]["path"] == str(attachment)
+            assert saved["settings"]["instructions"] == "Session default"
+            assert "This message only" in calls[0].prompt and "Session default" not in calls[0].prompt
+            assert original in calls[0].prompt and str(attachment) in calls[0].prompt
+            with pytest.raises(ControllerError, match="different message"):
+                await controller.send_message(chat["id"], original, "first", prompt_overrides={})
+            controller.attach_conversation_project(chat["id"], project["id"])
+            await controller.send_message(chat["id"], "Continue in this project", "second")
+            await controller.wait_idle()
+            assert calls[-1].cwd == Path(project["path"])
+            assert calls[-1].session_id is None
+            assert original in calls[-1].prompt  # Same selected conversation, no summary.
+            assert "Session default" in calls[-1].prompt and "This message only" not in calls[-1].prompt
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+def test_live_approval_is_durable_scoped_and_resolved_for_one_exact_action(tmp_path):
+    async def runner(spec, request, **kwargs):
+        permission = {"request_id": "native-tool-1", "subtype": "can_use_tool", "tool_name": "Write", "input": {"file_path": str(request.cwd / "approved.txt"), "content": "one action\n"}}
+        answer = await kwargs["on_permission"](permission)
+        assert answer == {"behavior": "allow", "updatedInput": permission["input"]}
+        (request.cwd / "approved.txt").write_text(answer["updatedInput"]["content"])
+        return result(spec, request, {"status": "complete", "summary": "The approved file is written.", "issues": []})
+
+    async def scenario():
+        controller, project = await setup(tmp_path, runner)
+        try:
+            task = await controller.start_task(project["id"], "Write the requested file", [{"title": "Write file", "reviewers": []}])
+            for _ in range(100):
+                await asyncio.sleep(.01)
+                saved = controller.task(task["id"])
+                if saved["status"] == "waiting_for_approval":
+                    break
+            pending = saved["pending_action"]
+            assert pending["live"] is True and pending["kind"] == "tool_approval"
+            assert not saved["progress"]["can_resume"]
+            assert not (Path(saved["worktree"]) / "approved.txt").exists()
+            assert saved["approvals"][0]["request"]["input"] == pending["input"]
+            reply = controller.resolve_approval(pending["id"], "allow")
+            assert reply["status"] == "allowed"
+            assert controller.resolve_approval(pending["id"], "allow")["id"] == reply["id"]
+            with pytest.raises(ControllerError, match="already been answered"):
+                controller.resolve_approval(pending["id"], "deny")
+            await controller.wait_idle()
+            finished = controller.task(task["id"])
+            assert finished["status"] == "ready", finished["error"]
+            assert finished["pending_action"] is None
+            assert (Path(finished["worktree"]) / "approved.txt").read_text() == "one action\n"
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+def test_prompt_can_explicitly_clear_a_session_model_pin(tmp_path):
+    async def runner(spec, request, **kwargs):
+        return result(spec, request, {"reply": "Done.", "action": "none", "goal": "", "task_id": "", "units": []})
+    async def scenario():
+        controller, project = await setup(tmp_path, runner, '\n[session_options.codex]\nmodels = ["configured-alternative"]\n')
+        try:
+            chat = controller.create_conversation(project["id"], settings={"providers": {"codex": {"model": "configured-alternative"}}})
+            sent = await controller.send_message(chat["id"], "Use automatic model choice for this message", "clear", prompt_overrides={"providers": {"codex": None}})
+            await controller.wait_idle()
+            snapshot = controller.store.one("SELECT settings_json FROM messages WHERE id=?", (sent["message_id"],))["settings"]
+            assert snapshot["settings"]["providers"] == {}
+            assert controller.conversation(chat["id"])["settings"]["providers"] == {"codex": {"model": "configured-alternative"}}
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+def test_neon_can_request_fresh_review_and_native_subagents_during_discussion(tmp_path):
+    implementations = 0
+    reviews = []
+    async def runner(spec, request, **kwargs):
+        nonlocal implementations
+        if request.role == "coordinator":
+            return result(spec, request, decision("Use a fresh adversarial review after the correction.", independent_review=True, allow_subagents=True))
+        if request.role == "implementer":
+            implementations += 1
+            assert request.allow_subagents is (implementations > 1)
+            (request.cwd / "change.txt").write_text(str(implementations))
+            return result(spec, request, {"status": "complete", "summary": "The change is ready.", "issues": []})
+        reviews.append(request.session_id)
+        data = approved(request)
+        if len(reviews) == 1:
+            data.update(verdict="changes_requested", summary="Correct the remaining edge case.", findings=["Correct the remaining edge case."])
+        return result(spec, request, data, "original-review" if len(reviews) == 1 else "fresh-review")
+    async def scenario():
+        controller, project = await setup(tmp_path, runner, '\n[policy]\nmax_repairs = 0\n')
+        try:
+            task = await controller.start_task(project["id"], "Complete the edge cases")
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == "ready", saved["error"]
+            assert reviews == [None, None]
+            assert saved["units"][0]["required_reviewers"] == ["codex"]
+            assert saved["units"][0]["independent_review"] is True
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_quota_fallback_requires_equivalent_available_model_and_honours_pins(tmp_path, pinned):
+    calls = []
+    async def runner(spec, request, **kwargs):
+        calls.append((spec.provider, request.role))
+        if request.role == "coordinator":
+            return result(spec, request, decision("The available Codex model preserves the required reasoning and code-editing quality for this change.", "reroute", quality_preserved=True, implementer="codex", reviewers=["agy"]))
+        if request.role == "implementer" and spec.provider == "claude":
+            raise ProviderBlocked("Usage limit reached", provider="claude", session_id="saved-claude")
+        if request.role == "implementer":
+            (request.cwd / "done.txt").write_text("done\n")
+            return result(spec, request, {"status": "complete", "summary": "Implemented.", "issues": []})
+        return result(spec, request, approved(request))
+    async def scenario():
+        controller, project = await setup(tmp_path, runner)
+        try:
+            config = controller._configuration(Path(project["path"]))
+            for provider in config["model_catalogue"]["providers"].values():
+                provider["status"] = "ready"
+                provider["models"][0]["availability"] = "available"
+            if pinned:
+                config["conversation_settings"] = {"conversation_id": None, "revision": 1, "settings": {"instructions": "", "providers": {}, "routing": {"mode": "manual", "implementer": "claude", "reviewers": ["codex"]}}}
+            task = await controller.start_task(project["id"], "Complete the change", _config_snapshot=config)
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == ("waiting_for_quota" if pinned else "ready"), saved["error"]
+            assert saved["units"][0]["implementer"] == ("claude" if pinned else "codex")
+            assert (("codex", "implementer") in calls) is (not pinned)
+            assert calls.count(("claude", "implementer")) == 1
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("failed_role", ["implementer", "planner"])
+def test_quota_reroute_keeps_existing_review_when_no_replacement_is_given(tmp_path, failed_role):
+    calls = []
+    failed_provider = "claude" if failed_role == "implementer" else "codex"
+
+    async def runner(spec, request, **kwargs):
+        calls.append((spec.provider, request.role))
+        if request.role == "coordinator":
+            answer = decision("The plan meets the request.")
+            if request.prompt.startswith("Usage limit reached"):
+                answer = decision("Use the available subscription model without changing the review stage.", "reroute", quality_preserved=True, **{failed_role: "agy"})
+            return result(spec, request, answer)
+        if request.role == failed_role and spec.provider == failed_provider:
+            raise ProviderBlocked("Usage limit reached", provider=spec.provider, session_id="saved-" + failed_role)
+        if request.role == "planner":
+            return result(spec, request, {"status": "ready", "message": "Write the requested file."})
+        if request.role == "implementer":
+            (request.cwd / "done.txt").write_text("done\n")
+            return result(spec, request, {"status": "complete", "summary": "The file is ready.", "issues": []})
+        return result(spec, request, approved(request))
+
+    async def scenario():
+        controller, project = await setup(tmp_path, runner)
+        try:
+            config = controller._configuration(Path(project["path"]))
+            for provider in config["model_catalogue"]["providers"].values():
+                provider["models"][0]["availability"] = "available"
+            unit = {"title": "Write file", "implementer": "claude", "planner": "codex" if failed_role == "planner" else None, "reviewers": ["codex"]}
+            task = await controller.start_task(project["id"], "Write the requested file", [unit], _config_snapshot=config)
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == "ready", saved["error"]
+            assert saved["units"][0][failed_role] == "agy"
+            assert saved["units"][0]["required_reviewers"] == ["codex"]
+            assert calls.count(("codex", "reviewer")) == 1
+            assert any(row["kind"] == "review" and row["provider"] == "codex" and row["status"] == "approved" for row in saved["receipts"])
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("replacement_reviewers", [[], ["codex"]])
+def test_quota_reroute_cannot_turn_the_reviewer_into_its_own_implementer(tmp_path, replacement_reviewers):
+    calls = []
+
+    async def runner(spec, request, **kwargs):
+        calls.append((spec.provider, request.role))
+        if request.role == "coordinator":
+            return result(spec, request, decision("Use Codex for implementation.", "reroute", quality_preserved=True, implementer="codex", reviewers=replacement_reviewers))
+        if spec.provider == "claude":
+            raise ProviderBlocked("Usage limit reached", provider="claude")
+        (request.cwd / "done.txt").write_text("done\n")
+        return result(spec, request, {"status": "complete", "summary": "The file is ready.", "issues": []})
+
+    async def scenario():
+        controller, project = await setup(tmp_path, runner)
+        try:
+            config = controller._configuration(Path(project["path"]))
+            for provider in config["model_catalogue"]["providers"].values():
+                provider["models"][0]["availability"] = "available"
+            task = await controller.start_task(project["id"], "Write the requested file", [{"title": "Write file", "implementer": "claude", "reviewers": ["codex"]}], _config_snapshot=config)
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == "waiting_for_quota", saved["error"]
+            assert saved["units"][0]["implementer"] == "claude"
+            assert saved["units"][0]["required_reviewers"] == ["codex"]
+            assert ("codex", "implementer") not in calls
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("with_plan", [False, True])
+def test_quota_replacement_receives_original_plan_or_instructions_once(tmp_path, with_plan):
+    instructions = "Write state.txt using the existing output convention.\nKeep the original ordering.\n"
+    plan = "Use the existing state format exactly.\nPreserve its documented ordering.\n"
+    reroute = "The available Gemini model preserves the required implementation quality."
+    correction = "Fix the state value while preserving the agreed approach."
+    replacement_calls = []
+    reviews = 0
+
+    async def runner(spec, request, **kwargs):
+        nonlocal reviews
+        if request.role == "planner":
+            return result(spec, request, {"status": "ready", "message": plan})
+        if request.role == "coordinator":
+            answer = decision("The plan meets the request.")
+            if request.prompt.startswith("Usage limit reached"):
+                answer = decision(reroute, "reroute", quality_preserved=True, implementer="agy", reviewers=["codex"])
+            return result(spec, request, answer)
+        if request.role == "implementer":
+            if spec.provider == "claude":
+                raise ProviderBlocked("Usage limit reached", provider="claude", session_id="original-implementation")
+            replacement_calls.append(request)
+            (request.cwd / "state.txt").write_text("draft\n" if len(replacement_calls) == 1 else "ready\n")
+            return result(spec, request, {"status": "complete", "summary": "The state file is ready.", "issues": []}, "replacement-implementation")
+        reviews += 1
+        data = approved(request)
+        if reviews == 1:
+            data.update(verdict="changes_requested", summary=correction, findings=[correction])
+        return result(spec, request, data)
+
+    async def scenario():
+        controller, project = await setup(tmp_path, runner)
+        try:
+            config = controller._configuration(Path(project["path"]))
+            for provider in config["model_catalogue"]["providers"].values():
+                provider["models"][0]["availability"] = "available"
+            unit = {"title": "State file", "instructions": instructions, "planner": "codex" if with_plan else None, "implementer": "claude", "reviewers": ["codex"]}
+            task = await controller.start_task(project["id"], "Complete the state file", [unit], _config_snapshot=config)
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == "ready", saved["error"]
+            assert len(replacement_calls) == 2
+            fresh, resumed = replacement_calls
+            original_context = plan if with_plan else instructions
+            assert fresh.session_id is None
+            assert fresh.prompt.startswith(reroute + "\n\nRespond and continue the implementation.")
+            assert fresh.prompt.count(original_context) == 1
+            assert resumed.session_id == "replacement-implementation"
+            assert resumed.prompt.startswith(correction + "\n\nRespond and continue the implementation.")
+            assert original_context not in resumed.prompt
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+def test_quota_resume_reuses_passed_checks_and_approved_review_for_unchanged_tree(tmp_path):
+    import sys
+    reviews = []
+    available = False
+    check_counter = tmp_path / "check-count"
+    async def runner(spec, request, **kwargs):
+        if request.role == "implementer":
+            (request.cwd / "done.txt").write_text("done\n")
+            return result(spec, request, {"status": "complete", "summary": "Implemented.", "issues": []})
+        reviews.append(spec.provider)
+        if spec.provider == "agy" and not available:
+            raise ProviderBlocked("Usage limit reached", provider="agy", session_id="saved-agy-review")
+        return result(spec, request, approved(request))
+    async def scenario():
+        nonlocal available
+        command = [sys.executable, "-c", "from pathlib import Path; p=Path(" + repr(str(check_counter)) + "); p.write_text(str(int(p.read_text()) + 1) if p.exists() else '1')"]
+        controller, project = await setup(tmp_path, runner, '\n[[validation.checks]]\nargv = ' + json.dumps(command) + '\n')
+        try:
+            task = await controller.start_task(project["id"], "Complete this change", [{"title": "Change", "implementer": "codex", "reviewers": ["claude", "agy"]}])
+            await controller.wait_idle()
+            assert controller.task(task["id"])["status"] == "waiting_for_quota"
+            available = True
+            await controller.resume_task(task["id"])
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == "ready", saved["error"]
+            assert check_counter.read_text() == "1"
+            assert reviews == ["claude", "agy", "agy"]
+            assert len([row for row in saved["receipts"] if row["kind"] == "validation"]) == 1
+            assert (await controller.integrate_task(task["id"]))["status"] == "integrated"
+        finally:
+            await controller.close()
+    asyncio.run(scenario())

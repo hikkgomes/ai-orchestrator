@@ -1,0 +1,46 @@
+# Copy to the harness data directory as config.toml. Use models available to you.
+# Provider roles are starting preferences. Relay's editable knowledge preferences
+# and each increment's explicit route determine the selected independent pair.
+[roles]
+coordinator = "agy"
+implementer = "claude"
+reviewers = ["codex"]
+
+[routing]
+allowed_implementers = ["claude", "codex", "agy"]
+allowed_reviewers = ["codex", "claude", "agy"]
+# Optional additional review requirements. An author cannot review its own increment.
+required_reviewers = []
+
+[providers.agy]
+executable = "agy"
+model = "gemini-4-hydrogen-high"
+effort = "high"
+timeout_seconds = 3600
+
+[providers.codex]
+executable = "codex"
+model = "gpt-6-luna"
+effort = "max"
+timeout_seconds = 3600
+
+[providers.claude]
+executable = "claude"
+model = "opus"
+effort = "medium"
+timeout_seconds = 3600
+
+[policy]
+max_repairs = 3
+max_parallel_tasks = 2
+# New adaptive tasks always receive independent review, including simple changes.
+require_checks = false
+check_timeout_seconds = 600
+max_units = 40
+
+[validation]
+discover = true
+checks = []
+
+[instructions]
+communication = "Use concise, plain British English. Default to one to three short sentences for acknowledgements and status. Explain the outcome, relevant checks or review, current state and actionable blocker. Leave hashes, full paths, commands and logs in task details unless requested. Preserve material qualifications and pending acceptance."

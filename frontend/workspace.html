@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="theme-color" content="#11121e"><meta name="apple-mobile-web-app-capable" content="yes"><link rel="manifest" href="/manifest.webmanifest"><link rel="icon" href="/icon.svg" type="image/svg+xml"><meta name="color-scheme" content="dark"><title>Relay</title><style>/* BUNDLED_STYLES */</style></head>
+<body>
+  <svg class="svg-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg"><defs>
+    <symbol id="relay-mark" viewBox="0 0 256 256"><!-- BUNDLED_RELAY_MARK --></symbol>
+    <symbol id="icon-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="icon-arrow" viewBox="0 0 24 24"><path d="m6 12 6-6 6 6M12 6v13"/></symbol>
+    <symbol id="icon-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="icon-menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
+    <symbol id="icon-sliders" viewBox="0 0 24 24"><path d="M4 7h6m4 0h6M4 17h10m4 0h2"/><circle cx="12" cy="7" r="2"/><circle cx="16" cy="17" r="2"/></symbol>
+    <symbol id="icon-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.8 9a2.3 2.3 0 1 1 3.2 2.1c-1 .4-1 1-1 2M12 16.5h.01"/></symbol>
+    <symbol id="icon-spark" viewBox="0 0 24 24"><path d="M12 3c1 6 3 8 9 9-6 1-8 3-9 9-1-6-3-8-9-9 6-1 8-3 9-9Z"/></symbol>
+    <symbol id="icon-chat" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 1-8 8H5l-3 3V11a9 9 0 1 1 18 0Z"/></symbol>
+    <symbol id="icon-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+    <symbol id="icon-folder" viewBox="0 0 24 24"><path d="M3 7V5h6l2 2h10v13H3Z"/></symbol>
+    <symbol id="icon-search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/></symbol>
+    <symbol id="icon-edit" viewBox="0 0 24 24"><path d="m4 16 11-11 4 4L8 20H4Z"/></symbol>
+    <symbol id="icon-attachment" viewBox="0 0 24 24"><path d="m9 13 6-6a3 3 0 0 1 4 4l-8 8a5 5 0 0 1-7-7l8-8"/></symbol>
+    <symbol id="icon-files" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6Z M14 3v5h4 M3 6v15"/></symbol>
+    <symbol id="icon-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+  </defs></svg>
+  <section id="unlock" class="unlock" hidden aria-labelledby="unlock-title"><div class="unlock-card">
+    <div class="brand"><svg class="brand-mark" aria-hidden="true"><use href="#relay-mark"/></svg><strong>Relay<span class="brand-dot">.</span></strong></div>
+    <h1 id="unlock-title">Connect this device</h1>
+    <div class="pair-target"><span>Connecting to</span><strong id="pair-target"></strong></div>
+    <p id="pair-instructions"></p>
+    <form id="pair-form"><label for="pair-code">Pairing code</label><input id="pair-code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX" required><label for="device-name">Device name</label><input id="device-name" autocomplete="off" placeholder="My phone" maxlength="80" required><button class="primary" type="submit">Connect device</button></form>
+    <p id="pair-error" class="error-text" role="alert"></p><details class="local-unlock" id="local-unlock"><summary>Use a local access token</summary>
+    <form id="unlock-form"><label for="access-token">Access token</label><input id="access-token" type="password" autocomplete="off" required><button class="primary" type="submit">Open Relay</button></form><p id="unlock-error" class="error-text" role="alert"></p></details>
+  </div></section>
+  <div id="workspace" class="workspace" hidden>
+    <button id="sidebar-scrim" class="sidebar-scrim" aria-label="Close navigation" tabindex="-1"></button>
+    <aside id="sidebar" class="sidebar" aria-label="Chats">
+      <div class="brand"><svg class="brand-mark" aria-hidden="true"><use href="#relay-mark"/></svg><strong>Relay<span class="brand-dot">.</span></strong></div>
+      <div id="node-picker" class="node-picker"><label for="node-select">Run on</label><select id="node-select" aria-label="Execution node"><option value="local">This Mac</option></select></div>
+      <button id="new-chat" class="new-chat"><svg class="icon"><use href="#icon-plus"/></svg>New chat</button>
+      <div class="search-box"><svg class="icon" aria-hidden="true"><use href="#icon-search"/></svg><label class="sr-only" for="chat-search">Search chats</label><input id="chat-search" type="search" placeholder="Search chats" autocomplete="off"></div>
+      <div class="section-heading"><h2 class="section-label">YOUR CHATS</h2><span id="chat-count" class="count"></span></div>
+      <nav id="conversations" class="conversation-list" aria-label="Recent chats"></nav>
+      <div class="sidebar-bottom">
+        <button id="connect-phone" class="utility-button" hidden><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="2.5" width="10" height="19" rx="2"/><path d="M11 18h2"/></svg>Connect phone</button>
+        <button id="app-settings-button" class="utility-button"><svg class="icon"><use href="#icon-sliders"/></svg>Settings</button>
+        <button id="guide-button" class="utility-button"><svg class="icon"><use href="#icon-help"/></svg>Help<span class="keycap">?</span></button>
+        <button id="connections-button" class="quiet" hidden>Connection requests</button>
+        <div class="sidebar-footer"><span id="connection-dot" class="dot"></span><span id="connection-status">Connecting</span><button id="lock-workspace" class="quiet">Lock</button></div>
+      </div>
+    </aside>
+    <main class="conversation-pane">
+      <header class="conversation-header">
+        <button id="menu-button" class="icon-button mobile-only" aria-label="Open chats" aria-expanded="false"><svg class="icon"><use href="#icon-menu"/></svg></button>
+        <div class="header-title"><h1 id="conversation-title">New chat</h1><p id="conversation-subtitle">Gemini · Google</p></div>
+        <button id="project-files-button" class="icon-button" aria-label="Browse project files" title="Project files" hidden><svg class="icon"><use href="#icon-files"/></svg></button>
+        <button id="rename-chat" class="icon-button" aria-label="Rename chat" title="Rename chat" hidden><svg class="icon"><use href="#icon-edit"/></svg></button>
+        <button id="chat-settings-button" class="quiet chat-settings-trigger" aria-label="Chat settings"><svg class="icon"><use href="#icon-sliders"/></svg><span>Chat settings</span></button>
+      </header>
+      <div id="banner" class="banner" role="status" hidden></div>
+      <div class="conversation-body">
+        <div id="messages" class="messages" role="log" aria-label="Chat" aria-live="polite"></div>
+        <div class="composer-wrap">
+          <form id="message-form" class="composer">
+            <div class="composer-topline"><span class="provider-identity"><svg class="icon" aria-hidden="true"><use href="#icon-spark"/></svg><strong id="composer-provider">Gemini</strong><span id="composer-provider-detail">Google</span></span><span id="draft-status" class="saved-label"></span></div>
+            <div id="attachment-previews" class="attachment-previews" hidden></div><p id="attachment-status" class="small-note" role="status" hidden></p><label class="sr-only" for="message-input">Message Gemini</label><textarea id="message-input" rows="2" placeholder="Message Gemini…"></textarea>
+            <div class="composer-footer">
+              <div class="composer-tools"><input id="attachment-input" type="file" multiple hidden><button id="attach-file" class="icon-button" type="button" title="Attach files" aria-label="Attach files"><svg class="icon"><use href="#icon-attachment"/></svg></button><button id="project-chip" class="composer-chip" type="button" aria-haspopup="dialog" aria-expanded="false"><svg class="icon"><use href="#icon-folder"/></svg><span id="project-chip-label">Add project</span></button><button id="routing-chip" class="composer-chip" type="button" title="Settings for this chat"><svg class="icon"><use href="#icon-sliders"/></svg><span id="routing-chip-label">Auto</span></button><button id="prompt-chip" class="composer-chip prompt-chip" type="button" title="Override settings for the next message"><span id="prompt-chip-label">This message</span></button></div>
+              <button id="send-message" class="primary send-button" type="submit" aria-label="Send message"><svg class="icon"><use href="#icon-arrow"/></svg></button>
+            </div>
+          </form>
+          <section id="project-popover" class="project-popover" role="dialog" aria-label="Choose a project" hidden>
+            <div class="popover-heading"><h2>Project for this chat</h2><button id="close-project-popover" class="icon-button" aria-label="Close project chooser"><svg class="icon"><use href="#icon-close"/></svg></button></div>
+            <p id="project-prompt" class="small-note">Open a folder or start something new.</p>
+            <button id="open-folder" class="project-action"><svg class="icon"><use href="#icon-folder"/></svg><span>Open folder…<small>Choose an existing project folder</small></span></button>
+            <button id="new-project" class="project-action"><svg class="icon"><use href="#icon-plus"/></svg><span>New project…<small>Create an empty project folder</small></span></button>
+            <button id="enter-project-path" class="quiet">Enter path…</button><p id="picker-status" class="small-note" role="status"></p>
+            <div id="recent-projects-section" hidden><h3 class="section-label">RECENT PROJECTS</h3><div id="recent-projects"></div></div>
+            <button id="remove-project" class="quiet" hidden>Remove from this draft</button>
+          </section>
+          <div class="composer-note"><span id="composer-hint">Enter to send · Shift + Enter for a new line</span><span id="project-context"></span></div>
+        </div>
+      </div>
+    </main>
+  </div>
+  <dialog id="path-dialog"><form id="path-form">
+    <div class="dialog-heading"><h2>Open a project</h2><button type="button" class="icon-button" data-close="path-dialog" aria-label="Close"><svg class="icon"><use href="#icon-close"/></svg></button></div>
+    <label for="project-path">Project folder</label><input id="project-path" placeholder="/Users/you/Git/project" required><p class="small-note">Use an existing Git project.</p><p id="path-error" class="error-text" role="alert"></p>
+    <div class="dialog-actions"><button type="button" class="quiet" data-close="path-dialog">Cancel</button><button type="submit" class="primary">Open project</button></div>
+  </form></dialog>
+  <dialog id="create-project-dialog"><form id="create-project-form">
+    <div class="dialog-heading"><h2>New project</h2><button type="button" class="icon-button" data-close="create-project-dialog" aria-label="Close"><svg class="icon"><use href="#icon-close"/></svg></button></div>
+    <label for="create-project-name">Name</label><input id="create-project-name" maxlength="120" placeholder="my-new-project" required>
+    <label for="create-project-parent">Parent folder</label><div class="input-with-button"><input id="create-project-parent" placeholder="/Users/you/Git" required><button id="choose-project-parent" type="button" class="secondary">Browse…</button></div>
+    <p class="small-note">Creates a new Git folder. Existing folders are left alone.</p><p id="create-project-status" class="small-note" role="status"></p><p id="create-project-error" class="error-text" role="alert"></p>
+    <div class="dialog-actions"><button type="button" class="quiet" data-close="create-project-dialog">Cancel</button><button type="submit" class="primary">Create project</button></div>
+  </form></dialog>
+  <dialog id="chat-settings-dialog" class="settings-dialog"><form id="chat-settings-form">
+    <div class="dialog-heading"><div><span id="chat-settings-eyebrow" class="eyebrow">THIS CHAT ONLY</span><h2 id="chat-settings-title">Chat settings</h2></div><button type="button" class="icon-button" data-close="chat-settings-dialog" aria-label="Close chat settings"><svg class="icon"><use href="#icon-close"/></svg></button></div>
+    <p id="settings-scope" class="small-note">These choices stay with this conversation.</p>
+    <label for="chat-instructions">Instructions for this chat</label><textarea id="chat-instructions" rows="3" maxlength="16000" placeholder="Constraints and preferences for this conversation…"></textarea>
+    <section class="chat-models" aria-labelledby="chat-models-title">
+      <div class="chat-models-heading"><h3 id="chat-models-title">Models</h3><button id="chat-refresh-models" class="quiet" type="button">Refresh models</button></div>
+      <p class="small-note">Choose a model within each provider, or let Gemini choose coding models for each step.</p>
+      <div id="chat-model-options" class="model-options"></div>
+      <div class="chat-models-footer"><button id="chat-reset-models" class="quiet" type="button">Use Auto models</button><p id="chat-model-status" class="small-note" role="status"></p></div>
+    </section>
+    <fieldset class="routing-choice"><legend>Who works on the code?</legend><label><input type="radio" name="chat-routing-mode" value="auto" checked><span><strong>Auto</strong><small>Gemini chooses providers and models for each step, using your choices above.</small></span></label><label><input type="radio" name="chat-routing-mode" value="manual"><span><strong>Choose team</strong><small>Choose the builder and any reviewers.</small></span></label></fieldset>
+    <div id="chat-manual-routing" class="model-controls" hidden><div><label for="chat-implementer">Builder provider</label><select id="chat-implementer"></select></div><fieldset id="chat-reviewers-field"><legend>Reviewer providers</legend><div id="chat-reviewers" class="reviewer-options"></div></fieldset></div>
+    <div class="routing-stage-controls"><div><label for="chat-planning">Planning</label><select id="chat-planning"><option value="auto">Auto · Neon decides</option><option value="always">Always plan first</option><option value="never">Skip separate planning</option></select></div><div><label for="chat-planner">Planner</label><select id="chat-planner"></select></div><div><label for="chat-review">Review</label><select id="chat-review"><option value="auto">Auto · Neon decides</option><option value="required">Require review</option><option value="none">No separate review</option></select></div><label class="checkbox-label"><input id="chat-independent-review" type="checkbox"><span>Fresh review conversation<small>Start without the planner's conversation history.</small></span></label></div>
+    <p id="chat-settings-detail" class="small-note">Running work keeps the settings it started with.</p><p id="chat-settings-error" class="error-text" role="alert"></p>
+    <div class="dialog-actions"><button id="clear-prompt-settings" type="button" class="quiet" hidden>Use chat settings</button><button type="button" class="quiet" data-close="chat-settings-dialog">Cancel</button><button id="save-chat-settings" type="submit" class="primary">Save for this chat</button></div>
+  </form></dialog>
+  <dialog id="rename-dialog"><form id="rename-form"><div class="dialog-heading"><h2>Rename chat</h2><button type="button" class="icon-button" data-close="rename-dialog" aria-label="Close"><svg class="icon"><use href="#icon-close"/></svg></button></div><label for="chat-title">Title</label><input id="chat-title" maxlength="120" required><p id="rename-error" class="error-text" role="alert"></p><div class="dialog-actions"><button type="button" class="quiet" data-close="rename-dialog">Cancel</button><button type="submit" class="primary">Save</button></div></form></dialog>
+  <dialog id="pairing-dialog" class="pairing-dialog" aria-labelledby="pairing-title">
+    <div class="dialog-heading"><div><h2 id="pairing-title">Connect your phone</h2><p class="small-note">One connection lets you switch between your connected hosts.</p></div><button type="button" class="icon-button" data-close="pairing-dialog" aria-label="Close pairing"><svg class="icon"><use href="#icon-close"/></svg></button></div>
+    <label for="pair-host">Connect through</label><select id="pair-host"></select>
+    <p class="small-note">Choose a host that stays awake when you are away.</p>
+    <div id="pairing-result" class="pairing-result" hidden>
+      <img id="pairing-qr" width="216" height="216" alt="Scan this one-time QR code to connect your phone"/>
+      <strong id="pairing-address"></strong>
+      <p id="pairing-expiry" class="small-note"></p>
+      <details class="pairing-manual"><summary>Use a link or enter the code manually</summary>
+        <label for="pairing-url">Pairing link</label><div class="input-with-button"><input id="pairing-url" readonly><button id="copy-pairing-url" class="secondary" type="button">Copy link</button></div>
+        <label for="pairing-code">Code for this address</label><div class="input-with-button"><input id="pairing-code" readonly><button id="copy-pairing-code" class="secondary" type="button">Copy</button></div>
+      </details>
+    </div>
+    <p id="pairing-status" class="small-note" role="status"></p><p id="pairing-error" class="error-text" role="alert"></p>
+    <div class="dialog-actions"><button id="pair-refresh" class="secondary" type="button">New code</button><button type="button" class="primary" data-close="pairing-dialog">Done</button></div>
+  </dialog>
+  <dialog id="app-settings-dialog" class="settings-dialog">
+    <div class="dialog-heading"><h2>Settings</h2><button type="button" class="icon-button" data-close="app-settings-dialog" aria-label="Close settings"><svg class="icon"><use href="#icon-close"/></svg></button></div>
+    <section class="settings-section"><div class="section-heading"><h3 id="settings-node-name">This Mac</h3><span class="eyebrow">CONNECTIONS</span></div><p id="settings-node-url" class="small-note"></p><div id="provider-connections"></div><p class="small-note">Relay uses the signed-in clients on this node. Model and routing choices belong to each chat.</p></section>
+    <section id="device-settings" class="settings-section"><h3>Paired devices</h3><div id="devices-list"></div><p id="pair-device-note" class="small-note"></p><button id="pair-device" class="secondary" type="button">Connect another device</button><p id="device-status" class="small-note" role="status"></p></section>
+    <section id="notification-settings" class="settings-section"><h3>Notifications on this device</h3><p id="notification-status" class="small-note" role="status"></p><div class="inline-actions"><button id="enable-notifications" class="secondary" type="button">Enable notifications</button><button id="disable-notifications" class="quiet" type="button" hidden>Disable notifications</button><button id="test-notifications" class="quiet" type="button" hidden>Send test</button></div></section>
+    <p id="embedded-settings-note" class="small-note" hidden>Open the Relay app to pair mobile devices and manage notifications.</p><p id="settings-error" class="error-text" role="alert"></p>
+    <section class="advanced-settings"><button id="other-work-button" class="settings-link" type="button" hidden><span><strong>Background work</strong><small>Work started outside your chats.</small></span><svg class="icon"><use href="#icon-chevron"/></svg></button></section>
+  </dialog>
+  <dialog id="files-dialog" class="files-dialog"><div class="dialog-heading"><div><span class="eyebrow">PROJECT FILES</span><h2 id="files-title">Files</h2></div><button type="button" class="icon-button" data-close="files-dialog" aria-label="Close files"><svg class="icon"><use href="#icon-close"/></svg></button></div><div id="files-breadcrumbs" class="files-breadcrumbs"></div><p id="files-error" class="error-text" role="alert"></p><div class="file-browser"><nav id="files-list" aria-label="Project files"></nav><section id="file-view"><p class="small-note">Choose a file to preview it.</p></section></div></dialog>
+  <dialog id="guide-dialog" class="guide-dialog"><div class="dialog-heading"><h2>Using Relay</h2><button type="button" class="icon-button" data-close="guide-dialog" aria-label="Close help"><svg class="icon"><use href="#icon-close"/></svg></button></div>
+    <div class="guide-sections"><details open><summary>Start with a chat</summary><p>Talk to Neon. Attach a project whenever you need files or code changes. Choose the node in the sidebar to work on your Mac or a connected host.</p><p>Enter sends. Shift + Enter adds a line. Drafts, attachments and one-message overrides stay with their chat and node.</p></details><details><summary>Choose how the work runs</summary><p><strong>Chat settings</strong> sets instructions, models, planning and review for the conversation. <strong>This message</strong> overrides those choices once. Auto lets Neon choose what the task needs.</p><p><strong>Refresh models</strong> checks your signed-in apps. A fresh review uses a separate conversation; normal review can continue the planner's conversation.</p></details><details><summary>Follow the work</summary><p>Work appears in the chat. <strong>Details</strong> contains changes, checks and the collapsed worker discussion with its original messages. Open the files button in the header to browse your project.</p><p><strong>Stop</strong> keeps saved work. <strong>Resume</strong> retries after a blocker or quota limit. <strong>Apply changes</strong> brings completed commits into the project's branch.</p></details><details><summary>Continue on your phone</summary><p>Choose <strong>Connect phone</strong> in the sidebar, select a host that stays awake, and scan the QR code with your phone camera. Confirm in Chrome or Safari. For iPhone notifications, add Relay to your Home Screen, open it there and enable notifications.</p><p>Closing the app does not stop work. The execution node must stay awake and connected. Choose an always-available remote host for work that should continue while your Mac is asleep.</p></details></div><div class="dialog-actions"><button type="button" class="primary" data-close="guide-dialog">Got it</button></div>
+  </dialog>
+  <dialog id="other-work-dialog" class="routing-dialog"><div class="dialog-heading"><h2>Background work</h2><button type="button" class="icon-button" data-close="other-work-dialog" aria-label="Close background work"><svg class="icon"><use href="#icon-close"/></svg></button></div><p>Work started from the command line or another connection.</p><div id="other-work-list"></div></dialog>
+  <dialog id="connections-dialog"><div class="dialog-heading"><h2>Connection requests</h2><button type="button" class="icon-button" data-close="connections-dialog" aria-label="Close"><svg class="icon"><use href="#icon-close"/></svg></button></div><p>Approve only the connection you are setting up.</p><div id="connection-requests"></div><p id="connections-error" class="error-text" role="alert"></p><div class="dialog-actions"><button type="button" class="secondary" data-close="connections-dialog">Close</button></div></dialog>
+  <script type="module">/* BUNDLED_SCRIPT */</script>
+</body></html>

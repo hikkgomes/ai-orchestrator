@@ -1,0 +1,20 @@
+# Copy to your repository as .harness.toml and adapt commands to its environment.
+# Repository contracts select roles/checks, never executable locations.
+[policy]
+require_checks = true
+check_timeout_seconds = 120
+
+[validation]
+discover = false
+
+[[validation.checks]]
+argv = ["python3", "-m", "pytest", "-q"]
+cwd = "."
+timeout_seconds = 120
+
+# Deployment acceptance remains separate from local code readiness.
+# [[acceptance.gates]]
+# name = "Deployment smoke test"
+# environment = "Linux production host"
+# description = "Run the deployed service's smoke test and inspect its output."
+# required = true

@@ -1,0 +1,61 @@
+# Using Relay
+
+## Install and start
+
+Follow the [installation instructions](../README.md). On macOS, run `orch install-app` and open Relay in Applications. You can also use `orch open` in a local browser or install the Codex integration.
+
+Sign into the official native AI clients on each execution host. Relay uses those sessions and their available models. The host must stay awake and connected while its workers run.
+
+## Start a chat
+
+Choose an execution host under **Run on**, then select **New chat**. A chat can start without a project. Use **Add project** to open an existing Git folder or **New project** to create one. Folder paths are interpreted on the selected host.
+
+Use the attachment button for files and screenshots. Enter sends; Shift + Enter adds a line. Each uploaded attachment must be readable by the selected provider.
+
+Switching hosts changes the workspace you are viewing. Existing tasks remain owned by their original host. Closing the interface does not cancel work.
+
+## Choose how the work runs
+
+Leave **Auto** selected for the coordinator to choose planning, implementation and review. Use **Chat settings** or **Auto** beside the composer to configure models, supported reasoning levels and routing for the conversation. **Choose team** lets you specify the builder and reviewers. **Refresh models** reads the selected host's connected clients.
+
+Use **This message → Use for next message** for a one-message override. It clears after sending. Existing work retains its original settings. Normal review can continue the planner's session; select **Fresh review conversation** for an independent review.
+
+## Follow work and handle approvals
+
+Work appears in the chat. **Details** contains changes, checks and collapsed worker discussions with their exact replies. Open the project-files button to browse files.
+
+Live Claude permission requests expose the requested action. **Allow once** or **Deny** applies to that action only. Other provider denials may require resolving access in the native client on the execution host and then selecting **Resume**. Resume alone grants no permission.
+
+**Stop** preserves saved work. **Resume** continues after a resolved blocker. **Apply changes** integrates completed, verified commits into the project's branch. Publishing or deployment requires its own permission.
+
+## Connect a phone
+
+Configure an HTTPS public address for a host as described in the [architecture guide](harness.md). Pair only trusted owner devices.
+
+1. Open **Connect phone** in Relay's sidebar.
+2. Select a host that stays awake and connected when you are away.
+3. Scan the QR code using your phone camera, open its link in your browser and select **Connect device**.
+
+The QR code includes the matching address and one-time code. If entering a code manually, use the exact address displayed in the pairing dialog. Codes expire and cannot be exchanged between hosts. A single pairing provides access to the configured execution nodes through the entry host. Only the local owner can manage or revoke paired devices.
+
+On Android, use Chrome's **More → Install and create shortcut → Install**. On iPhone or iPad, use Safari's **Share → Add to Home Screen**. Launch the installed web app.
+
+## Notifications
+
+Open **Settings → Notifications on this device**, select **Enable notifications**, grant permission and use **Send test**. Confirm that the alert arrives and opens Relay, including when the interface is in the background.
+
+Delivery depends on the selected host, device permissions and browser push service. Verify actual notification delivery on the physical device before relying on it. Remote work can continue without the Mac only when the execution and connection hosts remain available.
+
+## Context and quota
+
+Relay keeps project and conversation state. Store enduring project requirements in project documents, and temporary instructions in the chat or message override. It does not automatically import unrelated conversation history.
+
+**Waiting for quota** preserves work until allowance returns. A provider switch must preserve the required quality and capabilities. Relay does not automatically purchase credits or enable paid fallback.
+
+## Native clients and recovery
+
+Codex, Claude Code and Antigravity remain usable directly. Each host keeps its own sign-ins. Relay does not copy provider credentials or change accounts to work around blockers.
+
+If a provider's native sign-in expires, follow its official login flow on the execution host, then refresh models and verify a real provider call. Reauthentication does not resolve a file-permission denial.
+
+Keep personal instructions, deployment notes, credentials, device state, endpoint addresses and machine-specific configuration outside the application repository. Never commit them to a public branch.

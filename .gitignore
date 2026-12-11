@@ -45,3 +45,16 @@ htmlcov/
 .idea/
 *.swp
 *.swo
+
+# Local Finder metadata and frontend dependencies
+.DS_Store
+node_modules/
+
+# Private deployment and personal configuration must stay outside the source tree.
+/docs/instructions/
+/private-configuration/
+/deployment-notes/
+*.bundle
+.env
+.env.*
+!.env.example

@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ai-orchestrator"
-version = "0.1.0"
-description = "Local orchestrator for Claude Code and Codex as stateless worker processes."
+version = "0.6.0"
+description = "Relay: a persistent workspace for goals, adaptive agent routing and independently reviewed work."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -20,50 +20,54 @@ classifiers = [
 ]
 dependencies = [
     "click>=8.1",
-    "rich>=13.0",
-    "prompt_toolkit>=3.0",
-    "questionary>=2.0",
     "jsonschema>=4.17",
     "pydantic>=2.0",
     "filelock>=3.12",
+    "mcp>=1.29,<2",
+    "starlette>=1.6,<2",
+    "uvicorn>=0.52,<1",
+    "httpx>=0.28,<1",
+    "pywebpush>=2.0,<3",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=7.4",
     "pytest-cov>=4.1",
+    "pytest-asyncio>=1.3",
 ]
 
 [project.scripts]
-orch = "ai_orchestrator.cli:main"
-aio = "ai_orchestrator.cli:main"
+orch = "ai_orchestrator.harness.cli:main"
+aio = "ai_orchestrator.harness.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/ai_orchestrator"]
 include = [
-    "src/ai_orchestrator/schemas/*.json",
-    "src/ai_orchestrator/reviewer/rules.yaml",
-    "src/ai_orchestrator/reviewer/data/**",
+    "src/ai_orchestrator/harness/web/**",
+    "src/ai_orchestrator/harness/desktop/**",
 ]
 
 [tool.hatch.build.targets.sdist]
 include = [
     "src/",
-    "schemas/",
     "docs/",
     "scripts/",
     "tests/",
+    "frontend/",
+    "examples/",
+    "integrations/",
     "pyproject.toml",
     "README.md",
     "CLAUDE.md",
     "AGENTS.md",
-    ".ai-orchestrator/config.toml",
-    ".ai-orchestrator/workflow.yaml",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--tb=short"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.coverage.run]
 source = ["src/ai_orchestrator"]
