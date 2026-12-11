@@ -60,6 +60,10 @@ def owner_tools() -> list[types.Tool]:
             "conversation_id": {"type": "string", "minLength": 1, "maxLength": 256},
             "project_id": {"type": "string", "minLength": 1, "maxLength": 256},
         }, ["conversation_id", "project_id"], True),
+        ("harness_retry_message", "Retry the latest permission-blocked message without changing permissions or duplicating the request.", {
+            "conversation_id": {"type": "string", "minLength": 1, "maxLength": 256},
+            "message_id": {"type": "integer", "minimum": 1},
+        }, ["conversation_id", "message_id"], True),
         ("harness_resolve_approval", "Allow or deny the exact pending action once. Does not grant future permissions.", {
             "approval_id": {"type": "string", "minLength": 1, "maxLength": 256},
             "decision": {"type": "string", "enum": ["allow", "deny"]},

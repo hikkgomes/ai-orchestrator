@@ -118,15 +118,55 @@ REPLY_GUIDANCE = (
 
 
 def _provider_problem(detail: str, provider: str) -> str | None:
-    """Explain known actionable failures without copying provider output into chat."""
-    name = {"agy": "Google", "codex": "Codex", "claude": "Claude"}.get(provider, "The provider")
+    """Explain known failures without hiding their category."""
+    name = {"agy": "Gemini", "codex": "Codex", "claude": "Claude"}.get(provider, "The provider")
+    if re.search(r"permission[_ -]denied|denied.*permission|required tool access was denied|requires? approval|auto-denied|permission check failed", detail, re.I):
+        return f"{name} was denied permission to perform a required operation."
     if re.search(r"\b(?:sign[ -]?in|log[ -]?in|logged[ -]in)\b|authenticat", detail, re.I):
         return f"{name} needs you to sign in before it can continue."
     if re.search(r"quota|usage limit|rate.?limit|insufficient credits", detail, re.I):
         return f"{name} has reached a usage limit. Continue when it is available again."
-    if re.search(r"permission|denied|requires? approval", detail, re.I):
-        return f"{name} could not access something it needs. Resolve the denied access before continuing."
     return None
+
+
+def _permission_blocker(detail: str, provider: str, denied_tools: list[str] | None = None) -> dict | None:
+    """Expose the specific denied operations, not stdout, credentials or bypass advice."""
+    if not denied_tools and not re.search(r"permission[_ -]denied|denied.*permission|required tool access was denied|requires? approval|auto-denied|permission check failed", detail, re.I):
+        return None
+    entries = []
+    for value in denied_tools or [detail]:
+        if not isinstance(value, str):
+            continue
+        label, sep, body = value.partition(": ")
+        if sep and body.startswith("{"):
+            try:
+                payload = json.loads(body)
+                if isinstance(payload, dict) and isinstance(payload.get("message"), str):
+                    value = label + ": " + payload["message"]
+            except ValueError:
+                pass
+        value = re.split(r"\nDo not attempt to circumvent|Alternatively, re-run with --dangerously-skip-permissions", value, maxsplit=1, flags=re.I)[0].strip()
+        # Tool diagnostics can contain command arguments. Mask common credential
+        # forms before showing them to a connected device.
+        value = re.sub(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/-]+=*", r"\1[redacted]", value)
+        value = re.sub(r"(?i)((?:api[_-]?key|password|token|secret)\s*[=:]\s*)[^\s;,]+", r"\1[redacted]", value)
+        value = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,})\b", "[redacted]", value)
+        if value and value not in entries:
+            entries.append(value[:2000])
+    name = {"agy": "Gemini", "codex": "Codex", "claude": "Claude"}.get(provider, "The provider")
+    resolution = (
+        "Review the denied operation in the native client on this execution host. "
+        "Only grant the exact access you intend to allow, then retry the saved message. "
+        "Retrying does not change permissions or override an existing deny rule."
+    )
+    if provider == "agy":
+        resolution = (
+            "Antigravity's headless client cannot display a permission prompt. Review the exact denial in its native permission settings on this execution host. "
+            "Coordinator calls are read-only; Relay deliberately blocks shell commands and writes in that role. "
+            "Do not grant broader permissions to bypass that restriction. If the operation is unnecessary, send a revised request asking Gemini to proceed without it. "
+            "If you resolve a required permission in the native client, retry the saved message."
+        )
+    return {"kind": "permission", "provider": provider, "title": f"{name}: permission denied", "denied_tools": entries[:12], "resolution": resolution}
 
 
 def _execution_limits(config: dict) -> dict:
@@ -421,7 +461,54 @@ class Controller:
         result = self._conversation_record(id)
         self._public_conversation(result)
         result["messages"] = self.store.all("SELECT id,role,content,status,created_at,attachments_json,pending_action_json FROM messages WHERE conversation_id=? ORDER BY id", (id,))
+        # Older installations saved the denial in the worker receipt and event,
+        # but displayed a generic sentence. Recover it without rewriting history.
+        latest = next((message for message in reversed(result["messages"]) if message["role"] == "user"), None)
+        if latest and latest["status"] == "blocked":
+            blocker = self._conversation_permission_blocker(id, latest["id"])
+            if blocker:
+                for message in reversed(result["messages"]):
+                    if message["id"] <= latest["id"]:
+                        break
+                    if message["role"] == "system" and message["status"] == "blocked":
+                        message["pending_action"] = blocker
+                        message["content"] = blocker["title"] + ". Your original message is saved."
+                        break
         return result
+
+    def _conversation_permission_blocker(self, conversation_id: str, message_id: int) -> dict | None:
+        event = self.store.one("SELECT created_at,data_json FROM events WHERE conversation_id=? AND type='conversation.blocked' ORDER BY id DESC LIMIT 1", (conversation_id,))
+        if not event or event["data"].get("message_id") != message_id:
+            return None
+        saved = event["data"].get("problem")
+        if isinstance(saved, dict) and saved.get("kind") == "permission":
+            return saved
+        detail = event["data"].get("error", "")
+        worker = self.store.one("SELECT provider,content,metadata_json FROM worker_messages WHERE conversation_id=? AND role='coordinator' AND direction='received' AND status='blocked' AND created_at<=? ORDER BY id DESC LIMIT 1", (conversation_id, event["created_at"]))
+        # A previous invocation must never supply evidence for a new failure.
+        if not worker or not detail or not worker["content"].startswith(detail):
+            return None
+        problem = _permission_blocker(detail, worker["provider"], worker["metadata"].get("denied_tools"))
+        return {**problem, "message_id": message_id} if problem else None
+
+    async def retry_message(self, conversation_id: str, message_id: int) -> dict:
+        """Retry the latest permission-blocked turn in its original native session."""
+        self._need_started()
+        self._conversation_record(conversation_id)
+        with self.store.transaction():
+            latest = self.store.one("SELECT id,status FROM messages WHERE conversation_id=? AND role='user' ORDER BY id DESC LIMIT 1", (conversation_id,))
+            if not latest or latest["id"] != message_id:
+                raise ControllerError("Only the latest message in this chat can be retried.")
+            if latest["status"] in {"queued", "processing"}:
+                return {"conversation_id": conversation_id, "message_id": message_id, "status": latest["status"]}
+            if latest["status"] != "blocked" or not self._conversation_permission_blocker(conversation_id, message_id):
+                raise ControllerError("This message is no longer waiting on a permission blocker.")
+            if f"message:{message_id}" in self._jobs:
+                raise ControllerError("The previous invocation is still closing. Retry after it stops.")
+            self.store.execute("UPDATE messages SET status='queued',pending_action_json=NULL WHERE id=?", (message_id,))
+            self.store.event("conversation.retried", conversation_id=conversation_id, data={"message_id": message_id})
+        self._schedule_message(message_id, conversation_id)
+        return {"conversation_id": conversation_id, "message_id": message_id, "status": "queued"}
 
     @staticmethod
     def _settings_snapshot(conversation: dict) -> dict:
@@ -1045,7 +1132,7 @@ class Controller:
                     "Preserve the complete request in goal and worker instructions. Enable native subagents only when useful. "
                     "For a running task, steer it. Do not claim unexecuted actions. "
                     "Use only listed model IDs/efforts and approved check commands. Prefer available clients; the same model through another subscribed client is an option if its strengths and required tools are preserved. Quality takes priority over quota, then speed. "
-                    "Do not edit files or invoke workers yourself. With no project, discuss/research and ask for a project only when implementation needs one.\n\n"
+                    "Do not edit files or invoke workers yourself. Your coordinator role is read-only. Do not invoke shell commands or unsandboxed tools. Respect every access denial: never try to reach the denied resource through another command, tool or provider. If optional inspection is denied, leave it out; if access is essential, identify the exact operation, target and permission needed. With no project, discuss/research and ask for a project only when implementation needs one.\n\n"
                     + config["instructions"]["communication"] + "\n\nContext:\n" + encode(context)
                 )
                 if not conversation["session_id"]:
@@ -1111,8 +1198,16 @@ class Controller:
                         notice = "Another task already owns this project. Steer or resume it, or cancel it before starting another."
                     else:
                         notice = _provider_problem(str(error), conversation["provider"]) or "The coordinator could not complete this request. The failure details are saved; resolve the blocker, then send your message again."
-                self._message(conversation_id, "system", notice, status)
-                self.store.event("conversation.blocked", conversation_id=conversation_id, data={"message_id": message_id, "error": str(error)[:3000]})
+                problem = None
+                if status == "blocked" and (isinstance(error, ProviderError) or getattr(error, "denied_tools", None)):
+                    problem = _permission_blocker(str(error), conversation["provider"], getattr(error, "denied_tools", None))
+                    if problem:
+                        problem["message_id"] = message_id
+                        notice = problem["title"] + ". Your original message is saved."
+                notice_id = self._message(conversation_id, "system", notice, status)
+                if problem:
+                    self.store.execute("UPDATE messages SET pending_action_json=? WHERE id=?", (encode(problem), notice_id))
+                self.store.event("conversation.blocked", conversation_id=conversation_id, data={"message_id": message_id, "error": str(error)[:3000], **({"problem": problem} if problem else {})})
 
     def _save_session(self, task_id: str, key: str, session_id: str | None):
         if session_id:

@@ -380,7 +380,7 @@ async def test_mcp_bridge_preserves_protocol_and_ui_metadata_over_real_session(t
                 "harness_update_conversation_settings", "harness_update_conversation_title",
                 "harness_attach_conversation_project", "harness_upload_attachment", "harness_task_diff",
                 "harness_project_files", "harness_project_file",
-                "harness_resolve_approval",
+                "harness_resolve_approval", "harness_retry_message",
             }
             assert all(item.meta == {"ui": {"visibility": ["app"]}} for item in owner_tools.values())
             assert owner_tools["harness_routing_knowledge"].annotations.readOnlyHint is True
@@ -399,6 +399,7 @@ async def test_mcp_bridge_preserves_protocol_and_ui_metadata_over_real_session(t
                 ("harness_update_conversation_settings", {"conversation_id": "c1", "expected_revision": 1, "settings": {}}),
                 ("harness_attach_conversation_project", {"conversation_id": "c1", "project_id": "p1"}),
                 ("harness_resolve_approval", {"approval_id": "approval-1", "decision": "allow"}),
+                ("harness_retry_message", {"conversation_id": "c1", "message_id": 1}),
                 ("harness_upload_attachment", {"name": "spec.txt", "data": "c3BlYw==", "content_type": "text/plain"}),
                 ("harness_task_diff", {"task_id": "t1"}),
                 ("harness_project_files", {"project_id": "p1"}),

@@ -1559,3 +1559,35 @@ test('browser recogniser snapshots cannot erase an earlier utterance after a pau
         assert.equal(f.document.querySelector('#message-input').value, 'Keep this entire initial sentence. Then check the new implementation. Finish with a regression test.');
     } finally { f.close(); }
 });
+
+test('permission-blocked conversations show the actual denied actions and retry the saved message', async () => {
+    const state = initial(), c = chat('c1', 'p1', 'Permission blocked');
+    c.status = 'blocked';
+    c.messages = [
+        { id: 21, role: 'user', content: 'Inspect the project.', status: 'blocked', created_at: '2026-12-04T10:01:00Z' },
+        { id: 22, role: 'system', content: 'Gemini: permission denied. Your original message is saved.', status: 'blocked', created_at: '2026-12-04T10:02:00Z',
+          pending_action: { kind: 'permission', provider: 'agy', message_id: 21, denied_tools: ['run_command: git status; denied by policy', 'read_file: /fixture/.git/logs/HEAD <script>not executable</script>'], resolution: 'Review the exact permission in the native client.' } },
+    ];
+    state.conversations = [c];
+    const f = await fixture({ state, handler: (name, args) => {
+        if (name === 'harness_retry_message') {
+            assert.deepEqual(args, { conversation_id: 'c1', message_id: 21 });
+            c.status = 'processing'; c.messages[0].status = 'processing';
+            return { status: 'queued' };
+        }
+    } });
+    try {
+        await select(f, 'Permission blocked');
+        await until(() => f.document.querySelector('.conversation-blocker'));
+        const block = f.document.querySelector('.conversation-blocker');
+        assert.match(block.textContent, /git status; denied by policy/);
+        assert.match(block.textContent, /read_file: \/fixture\/\.git\/logs\/HEAD/);
+        assert.equal(block.querySelector('script'), null);
+        const retry = block.querySelector('button');
+        assert.equal(retry.textContent, 'Retry saved message');
+        retry.click();
+        await until(() => f.calls.some(item => item.name === 'harness_retry_message'));
+        await until(() => !f.document.querySelector('.conversation-blocker button'));
+        assert.equal(f.calls.some(item => item.name === 'harness_send_message'), false);
+    } finally { f.close(); }
+});

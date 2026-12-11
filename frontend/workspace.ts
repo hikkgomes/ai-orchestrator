@@ -333,6 +333,37 @@ function renderConversation() {
                 });
             article.append(body);
         }
+        const blocker = message.pending_action;
+        if (role === "system" && blocker?.kind === "permission") {
+            const panel = node("section", "", "conversation-blocker");
+            const heading = node("strong", "Denied operations");
+            panel.append(heading);
+            for (const denial of blocker.denied_tools || []) {
+                panel.append(node("pre", String(denial), "conversation-denial"));
+            }
+            if (!blocker.denied_tools?.length) panel.append(node("p", "The provider did not identify a specific operation."));
+            panel.append(node("p", blocker.resolution || "Resolve the exact permission in the native client before retrying.", "small-note"));
+            const latestUser = [...messages].reverse().find(item => item.role === "user");
+            const latestBlocker = [...messages].reverse().find(item => item.role === "system" && item.pending_action?.kind === "permission");
+            if (chat?.status === "blocked" && latestUser?.id === blocker.message_id && latestBlocker?.id === message.id) {
+                const nodeId = selectedNode, conversationId = chat.id, messageId = blocker.message_id;
+                const key = operationKey("retry-message:" + messageId, nodeId);
+                const retry = node("button", taskActions.has(key) ? "Retrying…" : "Retry saved message", "secondary");
+                retry.type = "button";
+                retry.disabled = taskActions.has(key);
+                retry.onclick = async () => {
+                    if (taskActions.has(key)) return;
+                    taskActions.add(key); renderConversation();
+                    try {
+                        await callAt(nodeId, "harness_retry_message", { conversation_id: conversationId, message_id: messageId });
+                        if (selectedNode === nodeId) await refresh();
+                    } catch (error) { if (selectedNode === nodeId) showError(error); }
+                    finally { taskActions.delete(key); if (selectedNode === nodeId) renderConversation(); }
+                };
+                panel.append(retry);
+            }
+            article.append(panel);
+        }
         if (attachments.length) { const files = node("div", "", "message-attachments"); for (const attachment of attachments) files.append(attachmentElement(attachment)); article.append(files); }
         container.append(article);
     }

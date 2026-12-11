@@ -457,3 +457,61 @@ def test_only_owner_listed_model_override_reaches_the_provider(tmp_path):
         finally:
             await controller.close()
     asyncio.run(scenario())
+
+def test_permission_failure_exposes_denied_operations_and_retries_original_message(tmp_path):
+    class DeniedOnce(Runner):
+        async def __call__(self, spec, request, **kwargs):
+            if not self.calls:
+                self.calls.append((spec, request))
+                denials = [
+                    'run_command: ' + json.dumps({"type": "TOOL_ERROR", "message": 'Permission denied for unsandboxed("git status"). Matches user-configured deny rule.'}),
+                    'read_file: ' + json.dumps({"type": "TOOL_ERROR", "message": 'permission check failed for read_file "/fixture/.git/logs/HEAD": user denied permission'}),
+                    'jetski: permission auto-denied in headless mode. Alternatively, re-run with --dangerously-skip-permissions',
+                ]
+                raise ProviderBlocked("Required tool access was denied: " + "; ".join(denials), provider="agy", session_id="original-session", denied_tools=denials)
+            return await super().__call__(spec, request, **kwargs)
+
+    async def scenario():
+        runner = DeniedOnce()
+        controller, project = await setup(tmp_path, runner)
+        try:
+            chat = controller.create_conversation(project["id"])
+            original = "Read the project specification without changing files."
+            queued = await controller.send_message(chat["id"], original, "permission-request")
+            await controller.wait_idle()
+            blocked = controller.conversation(chat["id"])
+            assert blocked["status"] == "blocked"
+            message = blocked["messages"][-1]
+            assert message["content"] == "Gemini: permission denied. Your original message is saved."
+            problem = message["pending_action"]
+            assert problem["message_id"] == queued["message_id"]
+            assert 'unsandboxed("git status")' in problem["denied_tools"][0]
+            assert "/fixture/.git/logs/HEAD" in problem["denied_tools"][1]
+            assert "headless mode" in problem["denied_tools"][2]
+            assert "dangerously-skip-permissions" not in str(problem)
+            assert "read-only" in problem["resolution"]
+            # Older database records had the raw event/receipt but no problem
+            # metadata. Recover the exact failure rather than changing history.
+            event = controller.store.one("SELECT id,data_json FROM events WHERE conversation_id=? AND type='conversation.blocked' ORDER BY id DESC LIMIT 1", (chat["id"],))
+            legacy = event["data"]; legacy.pop("problem")
+            controller.store.execute("UPDATE events SET data_json=? WHERE id=?", (encode(legacy), event["id"]))
+            controller.store.execute("UPDATE messages SET pending_action_json=NULL,content=? WHERE id=?", ("Old generic error", message["id"]))
+            restored = controller.conversation(chat["id"])
+            assert restored["messages"][-1]["pending_action"] == problem
+            with pytest.raises(ControllerError, match="latest message"):
+                await controller.retry_message(chat["id"], queued["message_id"] + 1)
+            await controller.retry_message(chat["id"], queued["message_id"])
+            await controller.retry_message(chat["id"], queued["message_id"])
+            await controller.wait_idle()
+            completed = controller.conversation(chat["id"])
+            assert len([item for item in completed["messages"] if item["role"] == "user"]) == 1
+            assert completed["messages"][0]["content"] == original
+            assert completed["status"] == "idle"
+            assert len(runner.calls) == 2
+            assert runner.calls[1][1].session_id == "original-session"
+            assert runner.calls[1][1].prompt == runner.calls[0][1].prompt
+            with pytest.raises(ControllerError, match="no longer"):
+                await controller.retry_message(chat["id"], queued["message_id"])
+        finally:
+            await controller.close()
+    asyncio.run(scenario())

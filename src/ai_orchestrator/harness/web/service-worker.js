@@ -1,4 +1,4 @@
-const SHELL_CACHE = "relay-shell-v6";
+const SHELL_CACHE = "relay-shell-v7";
 const SHELL = ["/", "/manifest.webmanifest", "/icon.svg", "/icon-192.png", "/icon-512.png"];
 self.addEventListener("install", event => {
   event.waitUntil(caches.open(SHELL_CACHE).then(cache => cache.addAll(SHELL)).then(() => self.skipWaiting()));
