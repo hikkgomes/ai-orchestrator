@@ -43,6 +43,7 @@ class ProviderRequest:
     allow_subagents: bool = False
     interactive_permissions: bool = False
     isolated_workspace: bool = False
+    review_evidence_paths: tuple[Path, ...] = ()
 
 
 @dataclass
@@ -55,6 +56,7 @@ class ProviderResult:
     exit_code: int
     denied_tools: list[str] = field(default_factory=list)
     raw_events: list[dict[str, Any]] = field(default_factory=list)
+    review_evidence: dict[str, Any] | None = None
 
 
 class ProviderError(RuntimeError):
@@ -186,6 +188,14 @@ def _agy_settings(request: ProviderRequest) -> dict[str, Any]:
                       (request.isolated_workspace and not rule.startswith("write_file(")) or
                       rule.startswith(("read_file(", "read_url(", "mcp("))]
             allows += [f"read_file({root})", *(f"command(regex:{pattern})" for pattern in _AGY_INSPECTION_PATTERNS)]
+            # Relay-created review reports and installed skill references are
+            # read-only inputs. Preserve native ask/deny precedence and do not
+            # grant access to the rest of the private evidence directory.
+            for path in request.review_evidence_paths:
+                value = str(path.resolve(strict=True))
+                if any(c in value for c in ("\n", "\r", "\x00", "(", ")", "*")):
+                    raise ValueError("unsafe review evidence path")
+                allows.append(f"read_file({value})")
             permissions["allow"] = list(dict.fromkeys(allows))
             denials += ["write_file(*)"]
             settings["toolPermission"] = "strict" if native.get("toolPermission") == "strict" else "request-review"

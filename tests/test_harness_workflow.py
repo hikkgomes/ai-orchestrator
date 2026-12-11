@@ -937,3 +937,173 @@ def test_account_exhaustion_does_not_invoke_another_model_for_later_role(tmp_pat
         finally:
             await controller.close()
     asyncio.run(scenario())
+
+
+def fixture_dissect(tmp_path, data_dir):
+    """Use a real subprocess and Git snapshots, without depending on host skills."""
+    from ai_orchestrator.harness.dissect import Dissect
+    skills = tmp_path / "skills"
+    script = """
+import argparse, json, os, subprocess
+from pathlib import Path
+parser = argparse.ArgumentParser()
+for name in ('root', 'mode', 'base', 'intent-file', 'output', 'caller-pid'):
+    parser.add_argument('--' + name, required=True)
+a = parser.parse_args()
+assert 'AI_REVIEW_APPROVED_PLANS' not in os.environ
+head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=a.root, text=True).strip()
+counter = Path(__file__).parent.parent / 'calls.txt'
+with counter.open('a') as f:
+    f.write(a.mode + '\\n')
+Path(a.output).write_text(json.dumps({
+    'schema_version': '1.2', 'mode': a.mode,
+    'scope': {'head': head, 'base': a.base, 'files': ['README.md']},
+    'intent': Path(a.intent_file).read_text(),
+    'repository': {'languages': ['python'], 'frameworks': []},
+    'behavioural_units': [], 'candidates': [],
+    'coverage': {'test-integrity': {'state': 'Not verified'}},
+    'test_evidence': {'state': 'Not verified'}, 'limitations': ['Runtime evidence not collected.'],
+}))
+"""
+    for mode in ("diff", "full"):
+        skill = skills / ("dissect-" + mode)
+        (skill / "reference").mkdir(parents=True)
+        (skill / "scripts").mkdir()
+        (skill / "SKILL.md").write_text("Installed " + mode + " skill.")
+        (skill / "reference/review-workflow.md").write_text("Verify the evidence.")
+        (skill / "scripts/build_review_context.py").write_text(script)
+    return Dissect(data_dir, (skills,))
+
+
+def test_dissect_cache_binds_scope_revision_index_intent_and_skill(tmp_path):
+    from ai_orchestrator.harness.dissect import DissectError
+    async def scenario():
+        root = repo(tmp_path / "project")
+        (root / "README.md").write_text("Updated.\n")
+        dissect = fixture_dissect(tmp_path, tmp_path / "data")
+        cancel = asyncio.Event()
+        first = await dissect.collect(root, "owner", "Original request", cancel, base="HEAD")
+        second = await dissect.collect(root, "owner", "Original request", cancel, base="HEAD")
+        assert not first.cached and second.cached and first.path == second.path
+        assert first.digest == second.digest
+        assert "Not verified" in first.prompt()
+        assert first.path.is_relative_to(tmp_path / "data")
+        first.verify(root)
+        git(root, "add", "README.md")
+        assert candidate(root).fingerprint == first.fingerprint
+        with pytest.raises(DissectError, match="revision changed"):
+            first.verify(root)
+        indexed = await dissect.collect(root, "owner", "Original request", cancel, base="HEAD")
+        assert not indexed.cached and indexed.index != first.index
+        intent = await dissect.collect(root, "owner", "New request", cancel, base="HEAD")
+        assert not intent.cached and intent.path != indexed.path
+        (dissect.skill("diff") / "reference/review-workflow.md").write_text("Updated canonical rules.")
+        revised = await dissect.collect(root, "owner", "New request", cancel, base="HEAD")
+        assert not revised.cached and revised.path != intent.path
+        full = await dissect.collect(root, "owner", "New request", cancel, mode="full")
+        assert full.mode == "full" and full.base == ""
+        assert (dissect.skill("diff") / "calls.txt").read_text().splitlines() == ["diff"] * 4
+        assert (dissect.skill("full") / "calls.txt").read_text().splitlines() == ["full"]
+        with pytest.raises(DissectError, match="requested review base"):
+            await dissect.collect(root, "owner", "New request", cancel, base="nonexistent-ref")
+        full.path.write_text("changed")
+        with pytest.raises(DissectError, match="report changed"):
+            full.verify(root)
+        regenerated = await dissect.collect(root, "owner", "New request", cancel, mode="full")
+        assert not regenerated.cached
+    asyncio.run(scenario())
+
+
+def test_dissect_prepares_once_for_multiple_reviewers_and_records_receipts(tmp_path):
+    reviews = []
+    async def runner(spec, request, **kwargs):
+        if request.role == "implementer":
+            (request.cwd / "README.md").write_text("Improved.")
+            return result(spec, request, {"status": "complete", "summary": "Implemented.", "issues": []})
+        assert request.role == "reviewer"
+        assert "Dissect review evidence" in request.prompt
+        assert "dissect-diff" in request.prompt
+        assert len(request.review_evidence_paths) == 3
+        evidence = request.review_evidence_paths[0]
+        payload = json.loads(evidence.read_text())
+        assert payload["mode"] == "diff"
+        assert payload["intent"] == "Update README as requested."
+        assert payload["scope"]["base"] == git(request.cwd, "rev-parse", "HEAD").decode().strip()
+        reviews.append(evidence)
+        return result(spec, request, approved(request))
+    async def scenario():
+        controller, project = await setup(tmp_path, runner)
+        controller.dissect = fixture_dissect(tmp_path, controller.data_dir)
+        try:
+            task = await controller.start_task(project["id"], "Update README as requested.",
+                [{"title": "README", "implementer": "claude", "reviewers": ["codex", "agy"]}])
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == "ready", saved["error"]
+            assert len(reviews) == 2 and reviews[0] == reviews[1]
+            receipts = [row for row in saved["receipts"] if row["kind"] == "review"]
+            assert len(receipts) == 2
+            assert all(row["details"]["dissect"]["skill"] == "dissect-diff" for row in receipts)
+            assert receipts[0]["details"]["dissect"]["sha256"] == receipts[1]["details"]["dissect"]["sha256"]
+            assert (controller.dissect.skill("diff") / "calls.txt").read_text().splitlines() == ["diff"]
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("scope", ["full", "diff"])
+def test_standalone_review_selects_dissect_and_is_read_only(tmp_path, scope):
+    calls = []
+    async def runner(spec, request, **kwargs):
+        calls.append(request)
+        if request.schema:
+            return result(spec, request, {"reply": "", "action": "review", "goal": "", "task_id": "",
+                           "units": [], "review_scope": scope, "review_base": "HEAD"})
+        assert request.role == "coordinator"
+        assert "dissect-" + scope in request.prompt
+        assert len(request.review_evidence_paths) == 3
+        payload = json.loads(request.review_evidence_paths[0].read_text())
+        assert payload["mode"] == scope
+        assert payload["intent"] == "Review the repository."
+        return ProviderResult(spec.provider, spec.model or "test", request.session_id, "Verified review findings.", None, 0)
+    async def scenario():
+        controller, project = await setup(tmp_path, runner)
+        controller.dissect = fixture_dissect(tmp_path, controller.data_dir)
+        try:
+            root = Path(project["path"])
+            initial = candidate(root)
+            chat = controller.create_conversation(project["id"])
+            await controller.send_message(chat["id"], "Review the repository.", "review-message")
+            await controller.wait_idle()
+            assert len(calls) == 2
+            assert any(row["content"] == "Verified review findings." for row in controller.conversation(chat["id"])["messages"])
+            assert candidate(root) == initial
+            assert not controller.tasks(project["id"])
+            assert (controller.dissect.skill(scope) / "calls.txt").read_text().splitlines() == [scope]
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+def test_missing_dissect_blocks_review_and_preserves_implementation(tmp_path):
+    from ai_orchestrator.harness.dissect import Dissect
+    async def runner(spec, request, **kwargs):
+        assert request.role == "implementer"
+        (request.cwd / "README.md").write_text("Improved.")
+        return result(spec, request, {"status": "complete", "summary": "Implemented.", "issues": []})
+    async def scenario():
+        controller, project = await setup(tmp_path, runner)
+        controller.dissect = Dissect(controller.data_dir, (tmp_path / "missing",))
+        try:
+            task = await controller.start_task(project["id"], "Update README.",
+                [{"title": "README", "implementer": "claude", "reviewers": ["codex"]}])
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == "blocked"
+            assert "Install the dissect-diff skill" in saved["error"]
+            assert not any(row["kind"] == "commit" for row in saved["receipts"])
+            assert (Path(saved["worktree"]) / "README.md").read_text() == "Improved."
+            assert (Path(project["path"]) / "README.md").read_text() == "Fixture.\n"
+        finally:
+            await controller.close()
+    asyncio.run(scenario())

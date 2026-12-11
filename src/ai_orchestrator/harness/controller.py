@@ -23,6 +23,7 @@ from .activity import activity_event, record_activity
 from .config import ConfigError, authorised_check, discover_checks, instructions, load_config, validate_check
 from .chat_settings import conversation_options, effective_config, human_title, model_options, unit_profiles, validate_settings
 from .knowledge import Knowledge
+from .dissect import Dissect, DissectError, ReviewEvidence
 from .providers import brief_planner
 from .model_catalogue import ModelCatalogue
 from .routing import select_route
@@ -103,9 +104,11 @@ COORDINATOR_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "properties": {
         "reply": {"type": "string", "description": "The user-facing answer in plain English. Default to one to three short sentences for acknowledgements or status. State the outcome, next action or actionable blocker; keep implementation detail in the other fields. Omit internal identifiers, full paths, commands, logs and repeated scope unless the user asks for that detail. Preserve important qualifications and pending acceptance."},
-        "action": {"type": "string", "enum": ["none", "start_task", "steer_task", "cancel_task", "resume_task"]},
+        "action": {"type": "string", "enum": ["none", "start_task", "steer_task", "cancel_task", "resume_task", "review"]},
         "goal": {"type": "string"}, "task_id": {"type": "string"},
         "units": {"type": "array", "items": UNIT_SCHEMA},
+        "review_scope": {"type": "string", "enum": ["diff", "full"], "description": "For a read-only review request: diff for changes; full for an audit of existing code."},
+        "review_base": {"type": "string", "description": "For a diff review, an explicit Git base ref; HEAD for uncommitted changes only. Leave empty for the default branch comparison."},
         "delivery": {"type": "string", "enum": ["apply", "ready"], "description": "Apply verified local changes for ordinary authorised implementation. Use ready when the user requests a separate branch, review before applying, or no integration."},
     }, "required": ["reply", "action", "goal", "task_id", "units"],
 }
@@ -204,7 +207,7 @@ def _process_start(pid: int) -> str | None:
 
 
 class Controller:
-    def __init__(self, data_dir: Path, config_path: Path | None = None, *, runner: Callable | None = None, catalogue=None):
+    def __init__(self, data_dir: Path, config_path: Path | None = None, *, runner: Callable | None = None, catalogue=None, dissect: Dissect | None = None):
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.config_path = Path(config_path).expanduser().resolve() if config_path else self.data_dir / "config.toml"
@@ -212,6 +215,8 @@ class Controller:
         self.store = Store(self.data_dir / "harness.sqlite3")
         self.knowledge = Knowledge(self.store)
         self.runner = runner
+        # A supplied runner is a test seam; fixtures can inject a collector.
+        self.dissect = dissect if dissect is not None else Dissect(self.data_dir) if runner is None else None
         self.models = catalogue if catalogue is not None else ModelCatalogue(self.data_dir)
         self._discover_models = runner is None or catalogue is not None
         self._lock = FileLock(self.data_dir / "controller.lock")
@@ -1120,7 +1125,7 @@ class Controller:
             missing = set(expected.files) - set(review["reviewed_files"])
             accepted = review["verdict"] == "approved" and not review["findings"] and not review["limitations"] and not missing
             self.store.receipt(task["id"], index, "integration-review", "approved" if accepted else "blocked",
-                               provider=reviewer, fingerprint=expected.fingerprint, details={**review, "missing_files": sorted(missing)})
+                               provider=reviewer, fingerprint=expected.fingerprint, details={**review, "missing_files": sorted(missing), "dissect": reply.review_evidence})
             assert_unchanged(root, expected)
             if not accepted:
                 raise ControllerError("The reconciliation needs further work. Both source and reconciliation worktree are preserved: " + _reply(reply))
@@ -1227,7 +1232,31 @@ class Controller:
         self.store.event("approval.resolved", task_id=approval["task_id"], conversation_id=approval["conversation_id"], data={"approval_id": approval_id, "decision": decision})
         return self.store.one("SELECT * FROM approvals WHERE id=?", (approval_id,))
 
-    async def _invoke(self, provider: str, config: dict, request, cancel: asyncio.Event, *, task_id: str | None = None, conversation_id: str | None = None, session_key: str | None = None):
+    async def _review_evidence(self, root: Path, owner: str, intent: str, cancel: asyncio.Event,
+                               *, mode: str = "diff", base: str | None = None,
+                               task_id: str | None = None, conversation_id: str | None = None) -> ReviewEvidence:
+        if self.dissect is None:
+            raise ControllerError("Dissect evidence collection is not configured.")
+        self.store.event("review.evidence_preparing", task_id=task_id, conversation_id=conversation_id,
+                         data={"skill": "dissect-" + mode})
+        evidence = await self.dissect.collect(root, owner, intent, cancel, mode=mode, base=base)
+        if task_id:
+            task = self._task(task_id)
+            self.store.receipt(task_id, min(task["unit_index"], len(task["units"]) - 1),
+                               "dissect", "prepared", fingerprint=evidence.fingerprint, details=evidence.receipt())
+        self.store.event("review.evidence_prepared", task_id=task_id, conversation_id=conversation_id,
+                         data=evidence.receipt())
+        return evidence
+
+    def _review_intent(self, task: dict) -> str:
+        # Only owner-authored input is passed as trusted intent. The model's
+        # plan is available in its review prompt, not a new approval.
+        source = (task.get("routing") or {}).get("source_message")
+        initial = source["content"] if source else task["goal"]
+        messages = self.store.all("SELECT message FROM steering WHERE task_id=? ORDER BY id", (task["id"],))
+        return "\n\n".join([initial, *(row["message"] for row in messages)])
+
+    async def _invoke(self, provider: str, config: dict, request, cancel: asyncio.Event, *, task_id: str | None = None, conversation_id: str | None = None, session_key: str | None = None, review_evidence: ReviewEvidence | None = None):
         from .providers import ProviderBlocked, ProviderMetadataError, ProviderSpec, invoke
         spec = ProviderSpec(provider=provider, **config["providers"][provider])
         callback = self.runner or invoke
@@ -1250,6 +1279,14 @@ class Controller:
             request = replace(request, isolated_workspace=True)
         if provider == "claude" and task_id:
             request = replace(request, interactive_permissions=True)
+        if request.role == "reviewer" and task_id and self.dissect is not None and review_evidence is None:
+            review_evidence = await self._review_evidence(
+                request.cwd, task_id, self._review_intent(self._task(task_id)), cancel,
+                base="HEAD", task_id=task_id, conversation_id=conversation_id)
+        if review_evidence is not None:
+            review_evidence.verify(request.cwd)
+            request = replace(request, prompt=request.prompt + review_evidence.prompt(),
+                              review_evidence_paths=review_evidence.allowed_paths)
         if task_id and request.role != "coordinator" and not request.session_id:
             source = (self._task(task_id).get("routing") or {}).get("source_message")
             if source:
@@ -1340,6 +1377,9 @@ class Controller:
                 jsonschema.validate(result.data, request.schema)
             except jsonschema.ValidationError as error:
                 raise ControllerError("Provider returned invalid control metadata: " + error.message) from error
+        if review_evidence is not None:
+            review_evidence.verify(request.cwd)
+            result.review_evidence = review_evidence.receipt()
         return result
 
     async def _answer(self, message_id: int, conversation_id: str, cancel: asyncio.Event):
@@ -1379,6 +1419,10 @@ class Controller:
                     "Split large work into coherent independently verifiable increments with precise deliverables, file scope and acceptance checks. Use available subscriptions rather than exhausting a single premium model. Preserve explicit owner model choices. "
                     "Planning and review may be omitted for suitable work, not to bypass required evidence. Explicit session/message choices win. Reuse relevant native sessions; brief-only Astra planning is separate from repository review. "
                     "Ensure unresolved work continues; a model claiming completion is not acceptance. "
+                    "For a standalone read-only code review or audit, choose action=review and review_scope=diff for changed code or full for existing/whole-repository code. "
+                    "For local uncommitted changes only set review_base=HEAD; for a specified branch or commit use that ref. "
+                    "Relay will prepare the correct Dissect evidence before you review; do not investigate or present review findings before that action. "
+                    "For implementation tasks Relay runs dissect-diff automatically before every reviewer turn, including integration review. "
                     "Preserve the complete request in goal and worker instructions. Enable native subagents only when useful. "
                     "For normal authorised implementation, choose delivery=apply to apply verified local changes automatically; choose ready if the user requests a separate branch or review before applying. Do not push or deploy without authorisation. For a running task, steer it. Do not claim unexecuted actions. "
                     "Use listed model IDs/efforts. Select checks appropriate to this task; configured checks remain mandatory, discovered commands are suggestions. Propose additional checks when useful; workers can run them through their normal native tool permissions. Prefer available clients; the same model through another subscribed client is an option if its strengths and required tools are preserved. Quality takes priority over quota, then speed. "
@@ -1405,6 +1449,26 @@ class Controller:
                     if not project:
                         raise ControllerError("Choose a project folder before starting implementation. Your conversation is saved.")
                     action_result = await self.start_task(project["id"], data["goal"], data["units"], conversation_id, f"message:{message_id}", _routing_snapshot=knowledge, _config_snapshot=config, _source_message_id=message_id, _delivery=data.get("delivery", "ready"))
+                elif action == "review":
+                    if not project:
+                        raise ControllerError("Choose a project folder before starting a code review.")
+                    mode = data.get("review_scope")
+                    if mode not in {"diff", "full"}:
+                        raise ControllerError("A review must identify its diff or full scope.")
+                    evidence = await self._review_evidence(
+                        root, conversation_id, message["content"], cancel, mode=mode,
+                        base=data.get("review_base") or None, conversation_id=conversation_id)
+                    result = await self._invoke(
+                        conversation["provider"], config,
+                        ProviderRequest(prompt="Perform the requested read-only code review. Original request:\n"
+                                        + message["content"] + _attachment_context(message.get("attachments") or [])
+                                        + "\n\nReport verified findings by severity with file locations and evidence. "
+                                        "Separate unverified areas and limitations. Do not edit code or start an implementation task.",
+                                        cwd=root, role="coordinator", session_id=result.session_id),
+                        cancel, conversation_id=conversation_id, review_evidence=evidence)
+                    if result.session_id:
+                        self.store.execute("UPDATE conversations SET session_id=? WHERE id=?", (result.session_id, conversation_id))
+                    data = {"reply": _reply(result)}
                 elif action in {"steer_task", "cancel_task", "resume_task"}:
                     chosen = self._task(data["task_id"])
                     if not project or chosen["project_id"] != project["id"]:
@@ -1440,7 +1504,7 @@ class Controller:
                 self.store.execute("UPDATE messages SET status=? WHERE id=?", (status, message_id))
                 notice = "The conversation was interrupted. Send a message to continue the saved session."
                 if status == "blocked":
-                    if isinstance(error, ConfigError):
+                    if isinstance(error, (ConfigError, DissectError)):
                         # These are controller-authored directions, including the exact
                         # proposed command the owner must authorise, not worker output.
                         notice = str(error)
@@ -1872,13 +1936,23 @@ class Controller:
                                 self.store.event("evidence.invalidated", task_id=task_id, data={"fingerprint": expected.fingerprint, "reason": str(error)})
                                 raise
                         if not feedbacks:
+                            review_evidence = None
+                            if unit["required_reviewers"] and self.dissect is not None:
+                                self._state(task_id, "reviewing")
+                                review_evidence = await self._review_evidence(
+                                    root, task_id, self._review_intent(self._task(task_id)), cancel,
+                                    base="HEAD", task_id=task_id, conversation_id=task["conversation_id"])
+                                assert_unchanged(root, expected)
                             for reviewer in unit["required_reviewers"]:
                                 self._state(task_id, "reviewing")
                                 key = self._worker_session_key(config, unit, "reviewer", reviewer)
                                 reviewer_config = self._worker_config(config, unit, reviewer, "reviewer")
                                 session_id = self._task(task_id)["sessions"].get(key)
                                 previous_reviews = self.store.all("SELECT * FROM receipts WHERE task_id=? AND unit_index=? AND kind='review' AND provider=? AND fingerprint=? AND status='approved' ORDER BY id DESC", (task_id, index, reviewer, expected.fingerprint))
-                                if any(receipt["details"].get("session_key") == key and receipt["details"].get("steering_version", 0) == steering_version and all(receipt["details"].get("requested_" + field) == reviewer_config["providers"][reviewer][field] for field in ("model", "effort")) for receipt in previous_reviews):
+                                if any(receipt["details"].get("session_key") == key and receipt["details"].get("steering_version", 0) == steering_version and all(receipt["details"].get("requested_" + field) == reviewer_config["providers"][reviewer][field] for field in ("model", "effort")) and (review_evidence is None or (
+                                    (receipt["details"].get("dissect") or {}).get("sha256") == review_evidence.digest
+                                    and (receipt["details"].get("dissect") or {}).get("index") == review_evidence.index
+                                )) for receipt in previous_reviews):
                                     continue
                                 review_prompt = _reply(implementation_result) + "\n\nReview the implementation."
                                 if not session_id:
@@ -1897,7 +1971,7 @@ class Controller:
                                 if steering:
                                     review_prompt += "\n\nUser instructions:\n" + steering
                                 try:
-                                    reviewed = await self._invoke(reviewer, reviewer_config, ProviderRequest(prompt=review_prompt, cwd=root, role="reviewer", session_id=session_id, schema=REVIEW_SCHEMA), cancel, task_id=task_id, conversation_id=task["conversation_id"], session_key=key)
+                                    reviewed = await self._invoke(reviewer, reviewer_config, ProviderRequest(prompt=review_prompt, cwd=root, role="reviewer", session_id=session_id, schema=REVIEW_SCHEMA), cancel, task_id=task_id, conversation_id=task["conversation_id"], session_key=key, review_evidence=review_evidence)
                                 except BaseException as error:
                                     self._save_session(task_id, key, getattr(error, "session_id", None))
                                     self.store.receipt(task_id, index, "review", "blocked", provider=reviewer, fingerprint=expected.fingerprint, details={"error": str(error), "session_id": getattr(error, "session_id", None), "requested_model": reviewer_config["providers"][reviewer]["model"], "requested_effort": reviewer_config["providers"][reviewer]["effort"]})
@@ -1906,7 +1980,7 @@ class Controller:
                                 review = reviewed.data
                                 missing = sorted(set(expected.files) - set(review["reviewed_files"]))
                                 verdict = "blocked" if review["limitations"] or missing else "changes_requested" if review["findings"] and review["verdict"] == "approved" else review["verdict"]
-                                self.store.receipt(task_id, index, "review", verdict, provider=reviewer, fingerprint=expected.fingerprint, details={**review, "model": reviewed.model, "requested_model": reviewer_config["providers"][reviewer]["model"], "requested_effort": reviewer_config["providers"][reviewer]["effort"], "session_id": reviewed.session_id, "session_key": key, "steering_version": steering_version, "missing_files": missing})
+                                self.store.receipt(task_id, index, "review", verdict, provider=reviewer, fingerprint=expected.fingerprint, details={**review, "model": reviewed.model, "requested_model": reviewer_config["providers"][reviewer]["model"], "requested_effort": reviewer_config["providers"][reviewer]["effort"], "session_id": reviewed.session_id, "session_key": key, "steering_version": steering_version, "missing_files": missing, "dissect": reviewed.review_evidence})
                                 try:
                                     assert_unchanged(root, expected)
                                 except WorkspaceError as error:
@@ -1948,7 +2022,7 @@ class Controller:
                 if (task.get("routing") or {}).get("delivery") == "apply" and not cancel.is_set():
                     try:
                         await self.integrate_task(task_id)
-                    except (ControllerError, WorkspaceError, ProviderError) as error:
+                    except (ControllerError, WorkspaceError, ProviderError, DissectError) as error:
                         # Keep completed work ready; explain the actual delivery
                         # obstacle instead of invalidating successful work.
                         self.store.update_task(task_id, error=str(error))

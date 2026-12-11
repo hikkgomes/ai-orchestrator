@@ -18,6 +18,14 @@ Provide access to the original request, constraints, accepted plan and relevant 
 
 Planning and review can inspect relevant evidence and run permitted checks without editing implementation files, except Astra's brief-only planning which receives evidence from Neon. An implementer claiming completion with unresolved issues must continue. Unexpected changed paths require Neon's scope assessment against the original request before they can be committed. Required acceptance checks apply to the actual candidate, and their failure remains visible. Preserve exact vendor sessions and original messages across interruption and recovery.
 
+## Review evidence
+
+Every implementation and reconciliation review uses the locally installed Dissect diff workflow. A standalone audit of existing or whole-repository code uses Dissect full; a standalone change review uses Dissect diff with the requested Git base. The coordinator chooses the scope from the request, without new user-facing modes.
+
+Relay runs Dissect's shared context builder before the reviewer, with the original user intent and exact Git scope. It retains the full report outside the checkout and provides a compact index and read-only references to the report and canonical skill instructions. Unchanged evidence is reused across reviewers and retries; a changed working tree, index, base, intent or skill invalidates it. The review receipt identifies the evidence used. A missing skill or failed context build blocks the affected review, rather than silently accepting an unprepared review.
+
+The reviewer follows Dissect's semantic workflow, traces relevant dependencies, falsifies candidates and verifies surviving findings. Deterministic matches are not findings, and unverified checks remain explicit. Relay does not automatically approve Dissect's optional dynamic command or mutation plans. Configured controller checks remain authoritative. Install both Dissect skills on every execution host that performs reviews.
+
 ## Context and resources
 
 Persist conversations and project state needed for continuity. Do not build personal or cross-project memory, import unrelated history or turn exploratory ideas into requirements. Load task-relevant project rules and references selectively.
