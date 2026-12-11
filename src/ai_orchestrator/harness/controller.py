@@ -24,7 +24,7 @@ from .config import ConfigError, authorised_check, discover_checks, instructions
 from .chat_settings import conversation_options, effective_config, human_title, model_options, unit_profiles, validate_settings
 from .knowledge import Knowledge
 from .dissect import Dissect, DissectError, ReviewEvidence
-from .providers import brief_planner
+from .providers import brief_planner, native_usage
 from .model_catalogue import ModelCatalogue
 from .routing import select_route
 from .store import Store, encode, identifier, now
@@ -1315,7 +1315,13 @@ class Controller:
                         self.store.execute("UPDATE conversations SET session_id=? WHERE id=?", (session_id, conversation_id))
                     elif task_id:
                         self._save_session(task_id, session_key or f"{request.role}:{provider}", session_id)
-            self.store.event("provider.progress", task_id=task_id, conversation_id=conversation_id, data={"provider": provider, "kind": kind, "activity": label})
+            progress = {"provider": provider, "kind": kind, "activity": label}
+            if kind == "subscription.quota":
+                # These windows already come from the native preflight. Keep
+                # their values without another request or an account identifier.
+                progress.update(role=request.role, model=spec.model, effort=spec.effort,
+                                windows=event.get("windows", []))
+            self.store.event("provider.progress", task_id=task_id, conversation_id=conversation_id, data=progress)
         call_id = identifier()
         self._active_calls[call_id] = {
             "id": call_id, "provider": provider, "role": request.role, "task_id": task_id,
@@ -1340,7 +1346,7 @@ class Controller:
                                           task_id=task_id, conversation_id=conversation_id,
                                           unit_index=current_unit, session_id=error.session_id,
                                           model=spec.model, status="invalid_metadata",
-                                          metadata={"denied_tools": error.denied_tools})
+                                          metadata={"denied_tools": error.denied_tools, "requested_model": spec.model, "effort": spec.effort, "native_usage": native_usage(provider, error.raw_events)})
                 correction = "Your previous response did not match the required result format: " + str(error) + "\nReturn the corrected structured result for the work already performed. Do not repeat tool actions or change files just to repair this metadata."
                 self.store.worker_message(provider, request.role, "sent", correction,
                                           task_id=task_id, conversation_id=conversation_id,
@@ -1353,11 +1359,11 @@ class Controller:
             error.role = request.role
             if task_id and request.role != "coordinator":
                 self._save_session(task_id, session_key or f"{request.role}:{provider}", getattr(error, "session_id", None))
-            self.store.worker_message(provider, request.role, "received", str(error), task_id=task_id, conversation_id=conversation_id, unit_index=current_unit, session_id=getattr(error, "session_id", request.session_id), model=spec.model, status="blocked", metadata={"denied_tools": getattr(error, "denied_tools", []), "stdout": getattr(error, "stdout", ""), "stderr": getattr(error, "stderr", "")})
+            self.store.worker_message(provider, request.role, "received", str(error), task_id=task_id, conversation_id=conversation_id, unit_index=current_unit, session_id=getattr(error, "session_id", request.session_id), model=spec.model, status="blocked", metadata={"denied_tools": getattr(error, "denied_tools", []), "stdout": getattr(error, "stdout", ""), "stderr": getattr(error, "stderr", ""), "requested_model": spec.model, "effort": spec.effort, "native_usage": native_usage(provider, getattr(error, "raw_events", []))})
             raise
         finally:
             self._active_calls.pop(call_id, None)
-        self.store.worker_message(provider, request.role, "received", _reply(result), task_id=task_id, conversation_id=conversation_id, unit_index=current_unit, session_id=result.session_id, model=result.model, metadata={**{key: value for key, value in (result.data or {}).items() if key not in {"message", "summary", "reply"}}, "denied_tools": result.denied_tools})
+        self.store.worker_message(provider, request.role, "received", _reply(result), task_id=task_id, conversation_id=conversation_id, unit_index=current_unit, session_id=result.session_id, model=result.model, metadata={**{key: value for key, value in (result.data or {}).items() if key not in {"message", "summary", "reply"}}, "denied_tools": result.denied_tools, "requested_model": spec.model, "effort": spec.effort, "native_usage": native_usage(provider, result.raw_events)})
         denied_required = bool(result.denied_tools) and (
             not request.schema or not isinstance(result.data, dict) or result.data.get("status") == "blocked" or
             result.data.get("verdict") == "blocked" or bool(result.data.get("limitations")) or
@@ -1415,7 +1421,7 @@ class Controller:
                     "Answer the request and choose any necessary action. For implementation, choose the route by complexity: "
                     "Sonnet is the normal implementer; request Codex planning/review when useful, with Opus or Fable only when justified and available. "
                     "You own discovery, user communication, coordination and delivery. For substantial architectural or integration work consult Astra using a compact technical brief containing the relevant findings, exact constraints, dependencies, proposed decisions and uncertainties. Astra plans from this evidence without repository tools. If it asks for a missing fact, collect and return that specific evidence. Do not delegate a second broad discovery. "
-                    "Choose role-specific models using models[].role: Astra for difficult planning, Sonnet for implementation, Sol for bounded review and technical analysis, Terra for mechanical checks. Use Opus or Fable for tightly scoped difficult reasoning only when justified and available without paid credits. Do not let specialists change the agreed architecture or scope. "
+                    "Choose role-specific models using models[].role: Astra for difficult planning, Sonnet for implementation, Sol for bounded review and technical analysis, Terra for mechanical checks. For automatic choices use the current suitable available model in the chosen family; prefer its newer version when supported, but preserve explicit pins, required capabilities and saved task routes. Use Opus or Fable for tightly scoped difficult reasoning only when justified and available without paid credits. Do not let specialists change the agreed architecture or scope. "
                     "Split large work into coherent independently verifiable increments with precise deliverables, file scope and acceptance checks. Use available subscriptions rather than exhausting a single premium model. Preserve explicit owner model choices. "
                     "Planning and review may be omitted for suitable work, not to bypass required evidence. Explicit session/message choices win. Reuse relevant native sessions; brief-only Astra planning is separate from repository review. "
                     "Ensure unresolved work continues; a model claiming completion is not acceptance. "

@@ -925,10 +925,16 @@ def test_structured_metadata_repair_resumes_same_session_without_reimplementing(
         calls.append(request)
         if count == 1:
             (request.cwd / "implementation.txt").write_text("Once only")
-            raise ProviderMetadataError("Invalid status field", provider=spec.provider, session_id="original-session")
+            kwargs["on_event"]({"type": "subscription.quota", "provider": "codex",
+                                "windows": [{"limitId": "codex", "primary": {"usedPercent": 21, "resetsAt": 2000000000}}]})
+            raise ProviderMetadataError("Invalid status field", provider=spec.provider, session_id="original-session",
+                                        raw_events=[{"type": "turn.completed", "usage": {"input_tokens": 120, "cached_input_tokens": 80, "output_tokens": 12}}])
         assert count == 2 and request.session_id == "original-session"
         assert "Do not repeat tool actions" in request.prompt
         assert (request.cwd / "implementation.txt").read_text() == "Once only"
+        data = {"status": "complete", "summary": "Implemented the increment.", "issues": []}
+        return ProviderResult(spec.provider, spec.model or "test", request.session_id, json.dumps(data), data, 0,
+                              raw_events=[{"type": "turn.completed", "usage": {"input_tokens": 30, "output_tokens": 3}}])
     async def scenario():
         controller, project = await setup(tmp_path, repository, Worker(implementer=implement))
         try:
@@ -938,7 +944,15 @@ def test_structured_metadata_repair_resumes_same_session_without_reimplementing(
             assert result["status"] == "ready", result["error"]
             assert len(calls) == 2
             assert result["units"][0]["attempts"] == 1
-            assert any(row["status"] == "invalid_metadata" for row in result["discussion"])
+            failed, repaired = [row for row in result["discussion"] if row["role"] == "implementer" and row["direction"] == "received"]
+            assert failed["status"] == "invalid_metadata"
+            assert failed["metadata"]["native_usage"] == {"input_tokens": 120, "cached_input_tokens": 80, "output_tokens": 12}
+            assert repaired["metadata"]["native_usage"] == {"input_tokens": 30, "output_tokens": 3}
+            assert repaired["metadata"]["effort"] == failed["metadata"]["effort"]
+            quota = next(event["data"] for event in controller.events(task_id=task["id"]) if event["type"] == "provider.progress" and event["data"].get("kind") == "subscription.quota")
+            assert quota["role"] == "implementer" and quota["windows"][0]["primary"]["usedPercent"] == 21
+            reviewer = next(row for row in result["discussion"] if row["role"] == "reviewer" and row["direction"] == "received")
+            assert reviewer["metadata"]["native_usage"] is None
         finally:
             await controller.close()
     run(scenario())

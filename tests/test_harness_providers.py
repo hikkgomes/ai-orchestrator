@@ -66,6 +66,20 @@ def test_parses_vendor_terminal_receipt(provider: str, tmp_path: Path):
     assert result.denied_tools == []
 
 
+@pytest.mark.parametrize("provider,terminal,expected", [
+    ("codex", {"type": "turn.completed", "usage": {"input_tokens": 30, "cached_input_tokens": 20, "output_tokens": 4}}, {"input_tokens": 30, "cached_input_tokens": 20, "output_tokens": 4}),
+    ("claude", {"type": "result", "usage": {"input_tokens": 5, "cache_read_input_tokens": 90, "cache_creation_input_tokens": 12, "output_tokens": 7}}, {"input_tokens": 5, "cache_read_input_tokens": 90, "cache_creation_input_tokens": 12, "output_tokens": 7}),
+    ("agy", {"event": "result", "result": {"usage": {"input_tokens": 20, "output_tokens": 4, "thinking_tokens": 8, "total_tokens": 32}}}, {"input_tokens": 20, "output_tokens": 4, "thinking_tokens": 8, "total_tokens": 32}),
+    ("codex", {"type": "turn.failed", "usage": {"input_tokens": 11, "output_tokens": 0, "cached_input_tokens": -1, "thinking_tokens": True, "cost": 123}}, {"input_tokens": 11, "output_tokens": 0}),
+    ("agy", {"event": "result", "result": {}}, None),
+    ("claude", {"type": "result", "usage": {"input_tokens": "30"}}, None),
+])
+def test_native_usage_preserves_reported_counters_without_estimation(provider, terminal, expected):
+    earlier = {"type": "assistant", "usage": {"input_tokens": 1000}}
+    assert providers.native_usage(provider, [earlier, terminal]) == expected
+    assert providers.native_usage(provider, [earlier]) is None
+
+
 @pytest.mark.parametrize("provider", ["codex", "claude", "agy"])
 def test_no_terminal_is_not_success(provider: str, tmp_path: Path):
     receipt = _Receipt(ProviderSpec(provider, provider), ProviderRequest("task", tmp_path, "reviewer"))

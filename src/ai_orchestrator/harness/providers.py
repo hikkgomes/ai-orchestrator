@@ -450,6 +450,36 @@ class _Receipt:
         return ProviderResult(self.spec.provider, self.model, self.session_id, self.text, self.data, exit_code, self.denied, self.events)
 
 
+def native_usage(provider: str, events: list[dict[str, Any]]) -> dict[str, int] | None:
+    """Keep terminal token counts in the vendor's own accounting units.
+
+    Counts are per native invocation, potentially including delegated work.
+    Cached-input and reasoning counters have vendor-specific semantics.
+    Missing telemetry is unknown, not zero; never estimate subscription cost.
+    """
+    fields = {
+        "input_tokens", "output_tokens", "total_tokens", "cached_input_tokens",
+        "cache_read_tokens", "cache_read_input_tokens", "cache_creation_input_tokens",
+        "cache_write_tokens", "thinking_tokens", "reasoning_tokens", "reasoning_output_tokens",
+    }
+    for event in reversed(events):
+        if provider == "codex" and event.get("type") in {"turn.completed", "turn.failed"}:
+            terminal = event
+        elif provider == "claude" and event.get("type") == "result":
+            terminal = event
+        elif provider == "agy" and event.get("event") == "result":
+            terminal = event.get("result")
+        else:
+            continue
+        usage = terminal.get("usage") if isinstance(terminal, dict) else None
+        if not isinstance(usage, dict):
+            return None
+        counts = {key: value for key, value in usage.items()
+                  if key in fields and type(value) is int and value >= 0}
+        return counts or None
+    return None
+
+
 def _error_text(value: Any) -> str:
     if isinstance(value, str):
         return value
