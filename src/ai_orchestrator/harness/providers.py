@@ -126,13 +126,39 @@ def provider_environment(source: Mapping[str, str] | None = None) -> dict[str, s
     return result
 
 
-def _agy_permissions(denials: list[str]) -> dict[str, list[str]]:
-    # --settings can replace a complete settings key. Preserve the user's
-    # existing global permission rules while adding this invocation's limits.
+# Antigravity's plan mode is an instruction, not a read-only OS sandbox.
+# Use whole-command regexes, not prefix grants (which also allow extra
+# flags, redirections and executable subcommands). The CLI's request-review
+# policy rejects unapproved commands in headless mode.
+_AGY_INSPECTION_PATTERNS = (
+    r"^pwd$",
+    r"^ls([[:blank:]]+-(a|l|la|al))?$",
+    r"^find[[:blank:]]+(\.|docs)[[:blank:]]+-maxdepth[[:blank:]]+[1-5][[:blank:]]+-type[[:blank:]]+f$",
+    r"^git[[:blank:]]+status([[:blank:]]+(-sb|-bs|-s|-b|--short|--branch|--porcelain(=v[12])?))*$",
+    r"^git[[:blank:]]+log([[:blank:]]+--oneline[[:blank:]]+-n[[:blank:]]+[1-9][0-9]?|[[:blank:]]+-n[[:blank:]]+[1-9][0-9]?[[:blank:]]+--oneline)$",
+    r"^git[[:blank:]]+ls-files$",
+    r"^git[[:blank:]]+branch[[:blank:]]+--show-current$",
+    r"^git[[:blank:]]+rev-parse[[:blank:]]+(HEAD|--show-toplevel)$",
+    r"^git[[:blank:]]+diff[[:blank:]]+--no-ext-diff[[:blank:]]+--no-textconv([[:blank:]]+--(stat|cached|name-only|name-status))*$",
+)
+_AGY_INSPECTION_GUIDANCE = (
+    "Relay permits the following bounded read-only inspection commands, as separate calls in the selected workspace: "
+    "pwd; ls -la; find . -maxdepth 3 -type f; git status -sb; git log -n 15 --oneline; "
+    "git ls-files; git branch --show-current; git rev-parse HEAD; git diff --no-ext-diff --no-textconv --stat "
+    "(omit --stat to inspect the diff). Use native file-reading/search tools for document contents. "
+    "Do not combine commands, redirect output, run scripts or modify the project. "
+    "Explicit owner denials and approval requirements still apply; never circumvent a denial."
+)
+
+
+def _agy_settings(request: ProviderRequest) -> dict[str, Any]:
+    # Settings overrides are invocation-local. A worker must not rewrite the
+    # native client's permission file or inherit implementer command grants
+    # when coordinating, planning or reviewing.
     path = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
     try:
-        settings = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-        original = settings.get("permissions", {})
+        native = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        original = native.get("permissions", {})
         if not isinstance(original, dict):
             raise ValueError("permissions must be an object")
         permissions = {}
@@ -142,10 +168,25 @@ def _agy_permissions(denials: list[str]) -> dict[str, list[str]]:
                 if not isinstance(values, list) or not all(isinstance(item, str) for item in values):
                     raise ValueError("permission rules must be lists of strings")
                 permissions[key] = list(values)
+        denials = [f"mcp({_HARNESS_MCP_NAME}/*)"]
+        settings: dict[str, Any] = {"useG1Credits": False, "permissions": permissions}
+        if request.role != "implementer":
+            root = str(Path(request.cwd).expanduser().resolve())
+            if Path(root).parent == Path(root) or any(c in root for c in ("\n", "\r", "\x00")):
+                raise ValueError("unsafe inspection workspace")
+            # User ask/deny entries retain their native precedence. Only the
+            # read-only roles' allow list is narrowed; native and implementer
+            # command approvals remain untouched.
+            allows = [rule for rule in permissions.get("allow", []) if rule.startswith(("read_file(", "read_url("))]
+            allows += [f"read_file({root})", *(f"command(regex:{pattern})" for pattern in _AGY_INSPECTION_PATTERNS)]
+            permissions["allow"] = list(dict.fromkeys(allows))
+            denials += ["write_file(*)", "mcp(*)"]
+            settings["toolPermission"] = "strict" if native.get("toolPermission") == "strict" else "request-review"
+            settings["enableTerminalSandbox"] = True
         permissions["deny"] = list(dict.fromkeys([*permissions.get("deny", []), *denials]))
-        return permissions
+        return settings
     except (OSError, ValueError, AttributeError) as error:
-        raise ProviderBlocked("Cannot preserve the existing Antigravity permission settings; fix its settings.json before retrying.", provider="agy") from error
+        raise ProviderBlocked("Cannot preserve the existing Antigravity permission settings; fix its settings.json or inspection workspace before retrying.", provider="agy") from error
 
 
 def build_command(spec: ProviderSpec, request: ProviderRequest, schema_path: Path | None = None, *, codex_harness_override: str | None = None) -> tuple[list[str], bytes]:
@@ -213,11 +254,11 @@ def build_command(spec: ProviderSpec, request: ProviderRequest, schema_path: Pat
 
     # Antigravity supports NDJSON prompts on stdin. Passing '-' to --print is
     # not its stdin protocol and would send a literal dash to the model.
-    denials = [f"mcp({_HARNESS_MCP_NAME}/*)"]
-    if readonly:
-        denials += ["write_file(*)", "command(*)", "mcp(*)"]
-    settings: dict[str, Any] = {"useG1Credits": False, "permissions": _agy_permissions(denials)}
+    settings = _agy_settings(request)
     args = [spec.executable, "--input-format", "stream-json", "--output-format", "stream-json", "--mode", "plan" if readonly else "auto", "--settings", json.dumps(settings, separators=(",", ":"))]
+    if readonly:
+        args.append("--sandbox")
+        prompt += "\n\n" + _AGY_INSPECTION_GUIDANCE
     if request.session_id:
         args += ["--conversation", request.session_id]
     if spec.model:
@@ -597,6 +638,14 @@ async def invoke(
         except SchemaError as exc:
             raise ProviderError(f"Invalid output schema: {exc.message}") from exc
     env = provider_environment()
+    if spec.provider == "agy" and request.role != "implementer":
+        # Prevent even read-only Git operations from refreshing the index,
+        # launching a pager, fsmonitor hook or configured signature helper.
+        env.update(GIT_OPTIONAL_LOCKS="0", GIT_PAGER="cat", GIT_CONFIG_COUNT="4",
+                   GIT_CONFIG_KEY_0="core.fsmonitor", GIT_CONFIG_VALUE_0="false",
+                   GIT_CONFIG_KEY_1="core.hooksPath", GIT_CONFIG_VALUE_1=os.devnull,
+                   GIT_CONFIG_KEY_2="log.showSignature", GIT_CONFIG_VALUE_2="false",
+                   GIT_CONFIG_KEY_3="status.submoduleSummary", GIT_CONFIG_VALUE_3="false")
     duplex = spec.provider == "claude" and request.interactive_permissions
     if duplex:
         if on_permission is None:

@@ -30,7 +30,7 @@ Use **This message → Use for next message** for a one-message override. It cle
 
 Work appears in the chat. **Details** contains changes, checks and collapsed worker discussions with their exact replies. Open the project-files button to browse files.
 
-Live Claude permission requests expose the requested action. **Allow once** or **Deny** applies to that action only. Other provider denials may require resolving access in the native client on the execution host and then selecting **Resume**. Resume alone grants no permission.
+Antigravity coordinators, planners and reviewers can read the selected workspace and run a bounded set of read-only inspection commands. Native owner ask/deny rules still take precedence. Relay does not inherit broad implementer command approvals for these roles, and it does not change native permission files. Live Claude permission requests expose the requested action. **Allow once** or **Deny** applies to that action only. Other provider denials may require resolving access in the native client on the execution host and then selecting **Resume**. Resume alone grants no permission.
 
 **Stop** preserves saved work. **Resume** continues after a resolved blocker. **Apply changes** integrates completed, verified commits into the project's branch. Publishing or deployment requires its own permission.
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import signal
 import sys
 from pathlib import Path
@@ -499,3 +500,63 @@ def test_codex_credit_guard_blocks_unknown_or_spendable_credit_pool(monkeypatch,
     with pytest.raises(ProviderBlocked, match="credit spending") as raised:
         asyncio.run(providers._codex_subscription_preflight(ProviderSpec("codex", "codex"), None, None))
     assert raised.value.billing_required is True
+
+
+@pytest.mark.parametrize("role", ["coordinator", "planner", "reviewer"])
+def test_agy_inspection_is_scoped_and_preserves_owner_restrictions(tmp_path, monkeypatch, role):
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    path = home / ".gemini/antigravity-cli/settings.json"
+    path.parent.mkdir(parents=True)
+    original = {"toolPermission": "always-proceed", "permissions": {
+        "allow": ["command(git commit)", "command(*)", "command(git log)", "read_url(example.org)", "read_file(/approved/source)", "write_file(*)", "mcp(linter/*)"],
+        "ask": ["command(git push)", "read_file(/sensitive)"],
+        "deny": ["read_file(/denied)", "command(git log -n 15 --oneline)"],
+    }}
+    path.write_text(json.dumps(original))
+    argv, stdin = build_command(ProviderSpec("agy", "agy"), ProviderRequest("Inspect", project, role))
+    effective = json.loads(argv[argv.index("--settings") + 1])
+    permissions = effective["permissions"]
+    assert effective["useG1Credits"] is False
+    assert effective["toolPermission"] == "request-review"
+    assert effective["enableTerminalSandbox"] is True and "--sandbox" in argv
+    assert argv[argv.index("--mode") + 1] == "plan"
+    assert permissions["ask"] == original["permissions"]["ask"]
+    assert set(original["permissions"]["deny"]) < set(permissions["deny"])
+    assert "write_file(*)" in permissions["deny"] and "mcp(*)" in permissions["deny"]
+    assert "command(*)" not in permissions["deny"]
+    assert {rule for rule in permissions["allow"] if not rule.startswith("command(regex:")} == {
+        "read_url(example.org)", "read_file(/approved/source)", f"read_file({project.resolve()})",
+    }
+    patterns = [rule[len("command(regex:"):-1].replace("[[:blank:]]", r"[ \t]") for rule in permissions["allow"] if rule.startswith("command(regex:")]
+    def permitted(command):
+        return any(re.fullmatch(pattern, command) for pattern in patterns)
+    for command in ["pwd", "ls -la", "find docs -maxdepth 3 -type f", "git status -sb", "git log -n 15 --oneline", "git log --oneline -n 10", "git ls-files", "git branch --show-current", "git rev-parse HEAD", "git diff --no-ext-diff --no-textconv --stat"]:
+        assert permitted(command), command
+    for command in ["git commit -m x", "git push", "git log -n 15 --oneline --output=out", "git status -sb > out", "git status -sb && touch out", "git status -sb; rm x", "git status\n-sb", "git -c core.pager=sh log", "git diff", "find . -delete", "find . -maxdepth 2 -type f -exec touch out ;", "ls -la /", "python3 -c print(1)"]:
+        assert not permitted(command), command
+    assert "git log -n 15 --oneline" in json.loads(stdin)["message"]["content"]
+    assert json.loads(path.read_text()) == original
+    # A native strict policy is not weakened for a headless run.
+    original["toolPermission"] = "strict"
+    path.write_text(json.dumps(original))
+    argv, _ = build_command(ProviderSpec("agy", "agy"), ProviderRequest("Inspect", project, role))
+    assert json.loads(argv[argv.index("--settings") + 1])["toolPermission"] == "strict"
+
+
+def test_agy_inspection_git_environment_is_read_only(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    events = result_events("agy")
+    cli = fake_cli(tmp_path, f"""assert os.environ["GIT_OPTIONAL_LOCKS"] == "0"
+assert os.environ["GIT_PAGER"] == "cat"
+assert os.environ["GIT_CONFIG_COUNT"] == "4"
+assert os.environ["GIT_CONFIG_KEY_0"] == "core.fsmonitor"
+assert os.environ["GIT_CONFIG_VALUE_0"] == "false"
+sys.stdin.read()
+for event in {events!r}:
+ print(json.dumps(event), flush=True)
+""")
+    result = asyncio.run(invoke(ProviderSpec("agy", str(cli), timeout_seconds=5), ProviderRequest("Inspect", tmp_path, "coordinator")))
+    assert result.session_id == SESSION

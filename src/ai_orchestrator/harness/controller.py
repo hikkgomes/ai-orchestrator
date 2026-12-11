@@ -162,7 +162,7 @@ def _permission_blocker(detail: str, provider: str, denied_tools: list[str] | No
     if provider == "agy":
         resolution = (
             "Antigravity's headless client cannot display a permission prompt. Review the exact denial in its native permission settings on this execution host. "
-            "Coordinator calls are read-only; Relay deliberately blocks shell commands and writes in that role. "
+            "Coordinator calls are read-only; Relay permits project reads and bounded Git/inspection commands, but not arbitrary shell commands or writes. "
             "Do not grant broader permissions to bypass that restriction. If the operation is unnecessary, send a revised request asking Gemini to proceed without it. "
             "If you resolve a required permission in the native client, retry the saved message."
         )
@@ -1132,7 +1132,7 @@ class Controller:
                     "Preserve the complete request in goal and worker instructions. Enable native subagents only when useful. "
                     "For a running task, steer it. Do not claim unexecuted actions. "
                     "Use only listed model IDs/efforts and approved check commands. Prefer available clients; the same model through another subscribed client is an option if its strengths and required tools are preserved. Quality takes priority over quota, then speed. "
-                    "Do not edit files or invoke workers yourself. Your coordinator role is read-only. Do not invoke shell commands or unsandboxed tools. Respect every access denial: never try to reach the denied resource through another command, tool or provider. If optional inspection is denied, leave it out; if access is essential, identify the exact operation, target and permission needed. With no project, discuss/research and ask for a project only when implementation needs one.\n\n"
+                    "Do not edit files or invoke workers yourself. Your coordinator role is read-only. Use permitted inspection tools only; do not invoke arbitrary commands or unsandboxed tools. Respect every access denial: never try to reach the denied resource through another command, tool or provider. If optional inspection is denied, leave it out; if access is essential, identify the exact operation, target and permission needed. With no project, discuss/research and ask for a project only when implementation needs one.\n\n"
                     + config["instructions"]["communication"] + "\n\nContext:\n" + encode(context)
                 )
                 if not conversation["session_id"]:
