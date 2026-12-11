@@ -536,3 +536,71 @@ def test_long_session_instructions_and_message_are_saved_without_truncation(tmp_
         finally:
             await controller.close()
     asyncio.run(scenario())
+
+def test_full_history_search_matches_old_messages_project_names_and_unicode(tmp_path):
+    async def scenario():
+        controller, project = await setup(tmp_path)
+        try:
+            first = controller.create_conversation(project["id"], title="Research")
+            second = controller.create_conversation(title="General conversation")
+            third = controller.create_conversation(title="No match")
+            early = controller._message(first["id"], "user", "Older note: Straße, café, [abc] and 100%_complete.")
+            recent = controller._message(first["id"], "assistant", "Another older [abc] note.")
+            controller._message(first["id"], "assistant", "A completely unrelated latest reply.")
+            controller._message(second["id"], "user", "General message includes CAFÉ.")
+            controller._message(third["id"], "user", "Unrelated.")
+            result = controller.search_conversations("[abc]")
+            assert len(result) == 1
+            assert result[0]["conversation_id"] == first["id"]
+            assert result[0]["message_id"] == recent
+            assert result[0]["match_count"] == 2
+            assert result[0]["match_ids"] == [early, recent]
+            assert "[abc]" in result[0]["snippet"]
+            assert "match_content" not in result[0]
+            assert controller.search_conversations("STRASSE")[0]["message_id"] == early
+            assert controller.search_conversations("100%_complete")[0]["message_id"] == early
+            assert {row["conversation_id"] for row in controller.search_conversations("café")} == {first["id"], second["id"]}
+            assert controller.search_conversations("Research")[0]["conversation_id"] == first["id"]
+            assert controller.search_conversations(project["name"])[0]["conversation_id"] == first["id"]
+            assert not controller.search_conversations("nothing-to-find")
+            assert not controller.search_conversations(" ")
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+def test_workspace_activity_reports_real_native_events_without_reasoning_or_arguments(tmp_path):
+    class ObservedRunner(Runner):
+        async def __call__(self, spec, request, **kwargs):
+            if request.role == "coordinator":
+                kwargs["on_event"]({"event": "init", "conversation_id": "activity-session", "init": {"model": "gemini-test"}})
+                kwargs["on_event"]({"event": "step_update", "step_update": {"tool_info": {"name": "read_file", "parameters": {"path": "/private/DO-NOT-DISPLAY"}}}})
+                kwargs["on_event"]({"event": "step_update", "step_update": {"tool_info": {"name": "read_file", "output": "PRIVATE-OUTPUT"}}})
+                kwargs["on_event"]({"event": "step_update", "step_update": {"thought": "PRIVATE-REASONING"}})
+            return await super().__call__(spec, request, **kwargs)
+    async def scenario():
+        runner = ObservedRunner()
+        runner.entered, runner.release = asyncio.Event(), asyncio.Event()
+        controller, project = await setup(tmp_path, runner)
+        try:
+            chat = controller.create_conversation(project["id"])
+            await controller.send_message(chat["id"], "Inspect the project", "activity-test")
+            await asyncio.wait_for(runner.entered.wait(), 2)
+            calls = controller.snapshot()["active_activity"]
+            assert len(calls) == 1
+            activity = calls[0]
+            assert activity["conversation_id"] == chat["id"]
+            assert activity["role"] == "coordinator"
+            assert activity["observed_model"] == "gemini-test"
+            assert activity["label"] == "Tool returned a result"
+            assert activity["updates"] == 4
+            assert [entry["label"] for entry in activity["recent"]] == ["Native session connected", "Reading project files", "Tool returned a result"]
+            assert "PRIVATE-" not in json.dumps(activity)
+            assert "DO-NOT-DISPLAY" not in json.dumps(activity)
+            runner.release.set()
+            await controller.wait_idle()
+            assert controller.snapshot()["active_activity"] == []
+        finally:
+            runner.release.set()
+            await controller.close()
+    asyncio.run(scenario())

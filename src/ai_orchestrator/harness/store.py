@@ -29,6 +29,7 @@ class Store:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.connection = sqlite3.connect(path, timeout=15, isolation_level=None)
         self.connection.row_factory = sqlite3.Row
+        self.connection.create_function("relay_casefold", 1, lambda value: str(value or "").casefold(), deterministic=True)
         self.connection.execute("PRAGMA journal_mode=WAL")
         self.connection.execute("PRAGMA foreign_keys=ON")
         self.connection.execute("PRAGMA busy_timeout=15000")

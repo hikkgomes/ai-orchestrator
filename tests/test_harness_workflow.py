@@ -761,3 +761,39 @@ def test_quota_resume_reuses_passed_checks_and_approved_review_for_unchanged_tre
         finally:
             await controller.close()
     asyncio.run(scenario())
+
+
+def test_workspace_credit_exhaustion_reroutes_to_an_independent_provider(tmp_path):
+    calls = []
+    async def runner(spec, request, **kwargs):
+        calls.append((spec.provider, request.role))
+        if request.role == "coordinator":
+            return result(spec, request, decision("The available Gemini reviewer preserves independent review for this change.", "reroute", quality_preserved=True, implementer="claude", reviewers=["agy"]))
+        if request.role == "reviewer" and spec.provider == "codex":
+            error = ProviderBlocked("Your workspace is out of credits. Add credits to continue.", provider="codex", session_id="saved-codex")
+            error.quota_scope = "provider"
+            raise error
+        if request.role == "implementer":
+            (request.cwd / "done.txt").write_text("done\n")
+            return result(spec, request, {"status": "complete", "summary": "Implemented.", "issues": []})
+        return result(spec, request, approved(request))
+    async def scenario():
+        controller, project = await setup(tmp_path, runner)
+        try:
+            config = controller._configuration(Path(project["path"]))
+            for provider in config["model_catalogue"]["providers"].values():
+                provider["status"] = "ready"
+                provider["models"][0]["availability"] = "available"
+            task = await controller.start_task(project["id"], "Complete the change", _config_snapshot=config)
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == "ready", saved["error"]
+            assert saved["units"][0]["implementer"] == "claude"
+            assert saved["units"][0]["required_reviewers"] == ["agy"]
+            assert calls.count(("claude", "implementer")) == 1
+            assert calls.count(("codex", "reviewer")) == 1
+            assert calls.count(("agy", "reviewer")) == 1
+            assert any(r["kind"] == "review" and r["provider"] == "agy" and r["status"] == "approved" for r in saved["receipts"])
+        finally:
+            await controller.close()
+    asyncio.run(scenario())

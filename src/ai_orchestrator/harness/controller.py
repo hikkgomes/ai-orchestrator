@@ -18,6 +18,7 @@ from typing import Any, Callable
 import jsonschema
 from filelock import FileLock, Timeout as LockTimeout
 
+from .activity import activity_event, record_activity
 from .config import ConfigError, authorised_check, discover_checks, instructions, load_config, validate_check
 from .chat_settings import conversation_options, effective_config, human_title, model_options, unit_profiles, validate_settings
 from .knowledge import Knowledge
@@ -125,7 +126,7 @@ def _provider_problem(detail: str, provider: str) -> str | None:
         return f"{name} was denied permission to perform a required operation."
     if re.search(r"\b(?:sign[ -]?in|log[ -]?in|logged[ -]in)\b|authenticat", detail, re.I):
         return f"{name} needs you to sign in before it can continue."
-    if re.search(r"quota|usage limit|rate.?limit|insufficient credits", detail, re.I):
+    if re.search(r"quota|usage limit|rate.?limit|insufficient credits|out of credits|credits depleted", detail, re.I):
         return f"{name} has reached a usage limit. Continue when it is available again."
     return None
 
@@ -444,6 +445,48 @@ class Controller:
             self._public_conversation(conversation)
         return conversations
 
+    def search_conversations(self, query: str) -> list[dict]:
+        """Search full saved chat history without downloading it to the sidebar."""
+        query = query.strip().casefold()
+        if not query:
+            return []
+        rows = self.store.all(
+            """WITH matches AS (
+                SELECT conversation_id, MAX(id) AS message_id, COUNT(*) AS match_count,
+                       json_group_array(id) AS match_ids_json
+                FROM messages WHERE instr(relay_casefold(content), ?) > 0
+                GROUP BY conversation_id
+            )
+            SELECT c.id AS conversation_id,c.title,c.project_id,c.updated_at,
+                   COALESCE(matches.match_count,0) AS match_count,
+                   matches.message_id,matches.match_ids_json,m.content AS match_content
+            FROM conversations c
+            LEFT JOIN projects p ON p.id=c.project_id
+            LEFT JOIN matches ON matches.conversation_id=c.id
+            LEFT JOIN messages m ON m.id=matches.message_id
+            WHERE matches.message_id IS NOT NULL OR instr(relay_casefold(c.title), ?) > 0
+                OR instr(relay_casefold(p.name), ?) > 0
+            ORDER BY c.updated_at DESC""",
+            (query, query, query),
+        )
+        for row in rows:
+            row["match_ids"] = sorted(row["match_ids"] or [])
+            content = row.pop("match_content") or ""
+            if content:
+                # Translate a casefolded match offset to an original character
+                # offset (casefold can expand a character, e.g. sharp s).
+                folded_offset = content.casefold().find(query)
+                offset, folded = 0, 0
+                while offset < len(content) and folded < folded_offset:
+                    folded += len(content[offset].casefold())
+                    offset += 1
+                start = max(0, offset - 45)
+                end = min(len(content), offset + max(110, min(len(query), 180)))
+                row["snippet"] = ("…" if start else "") + content[start:end].replace("\n", " ") + ("…" if end < len(content) else "")
+            else:
+                row["snippet"] = ""
+        return rows
+
     def _conversation_record(self, conversation_id: str) -> dict:
         result = self.store.one("SELECT * FROM conversations WHERE id=?", (conversation_id,))
         if not result:
@@ -707,7 +750,7 @@ class Controller:
             "unit_order": "sequential", "repository_rule": "one active task per Git repository",
         }
         routing = {"mode": "adaptive", "knowledge_revision": knowledge["revision"], "preferences": knowledge["preferences"], **self.config["routing"]}
-        return {"projects": self.list_projects(), "conversations": self.list_conversations(), "tasks": tasks, "event_cursor": cursor, "providers": self.config["roles"], "conversation_options": conversation_options(self._configuration()), "routing": routing, "concurrency": concurrency, "limits": _execution_limits(self.config), "status": "running" if self._started else "stopped"}
+        return {"projects": self.list_projects(), "conversations": self.list_conversations(), "tasks": tasks, "event_cursor": cursor, "providers": self.config["roles"], "conversation_options": conversation_options(self._configuration()), "routing": routing, "concurrency": concurrency, "active_activity": copy.deepcopy(list(self._active_calls.values())), "limits": _execution_limits(self.config), "status": "running" if self._started else "stopped"}
 
     def routing_knowledge(self) -> dict:
         return self.knowledge.read()
@@ -1176,9 +1219,12 @@ class Controller:
         current_unit = self._task(task_id)["unit_index"] if task_id else None
         self.store.worker_message(provider, request.role, "sent", request.prompt, task_id=task_id, conversation_id=conversation_id, unit_index=current_unit, session_id=request.session_id, model=spec.model, status="sent", metadata={"timeout_seconds": spec.timeout_seconds, "effort": spec.effort})
         def on_process(pid, pgid):
+            record_activity(self._active_calls[call_id], "Native client started", now())
             self.store.event("process.started", task_id=task_id, conversation_id=conversation_id, data={"pid": pid, "pgid": pgid, "start": _process_start(pid), "provider": provider})
         def on_event(event):
-            kind = event.get("type", "progress") if isinstance(event, dict) else "progress"
+            kind = (event.get("type") or event.get("event") or "progress") if isinstance(event, dict) else "progress"
+            label, observed_model = activity_event(provider, event) if isinstance(event, dict) else (None, None)
+            record_activity(self._active_calls[call_id], label, now(), observed_model)
             if isinstance(event, dict):
                 session_id = event.get("session_id") or event.get("thread_id") or event.get("conversation_id")
                 for field in ("result", "update"):
@@ -1190,9 +1236,14 @@ class Controller:
                         self.store.execute("UPDATE conversations SET session_id=? WHERE id=?", (session_id, conversation_id))
                     elif task_id:
                         self._save_session(task_id, session_key or f"{request.role}:{provider}", session_id)
-            self.store.event("provider.progress", task_id=task_id, conversation_id=conversation_id, data={"provider": provider, "kind": kind})
+            self.store.event("provider.progress", task_id=task_id, conversation_id=conversation_id, data={"provider": provider, "kind": kind, "activity": label})
         call_id = identifier()
-        self._active_calls[call_id] = {"provider": provider, "role": request.role, "task_id": task_id, "conversation_id": conversation_id}
+        self._active_calls[call_id] = {
+            "id": call_id, "provider": provider, "role": request.role, "task_id": task_id,
+            "conversation_id": conversation_id, "model": spec.model, "effort": spec.effort,
+            "started_at": now(), "last_update_at": None, "label": "Preparing the native session",
+            "updates": 0, "recent": [],
+        }
         try:
             callbacks = {"cancel_event": cancel, "on_process": on_process, "on_event": on_event}
             if request.interactive_permissions:
@@ -1281,6 +1332,8 @@ class Controller:
                 prompt = (
                     "Answer the request and choose any necessary action. For implementation, choose the route by complexity: "
                     "Sonnet is the normal implementer; request Codex planning/review when useful, with Opus or Fable only when justified and available. "
+                    "For automatic routing, use Sol for routine Codex planning and review when available. Reserve Astra for focused difficult decisions or critical independent judgement where its strengths materially matter. "
+                    "Do not spend a scarce premium turn on open-ended repository exploration, repeated long checks or routine follow-ups: have adequate workers collect concrete evidence first. Neon owns those iterations. Preserve explicit owner model choices. "
                     "Planning and review may be omitted for suitable work. Explicit session/message choices win. "
                     "A planner also reviews in its original conversation unless independent_review is justified. "
                     "Preserve the complete request in goal and worker instructions. Enable native subagents only when useful. "
@@ -1332,7 +1385,7 @@ class Controller:
                 if session_id:
                     self.store.execute("UPDATE conversations SET session_id=? WHERE id=?", (session_id, conversation_id))
                 status = "interrupted" if cancel.is_set() or isinstance(error, asyncio.CancelledError) else "blocked"
-                if status == "blocked" and isinstance(error, ProviderError) and not getattr(error, "billing_required", False) and re.search(r"quota|usage limit|rate.?limit|insufficient credits", str(error), re.I) and not self._closing:
+                if status == "blocked" and isinstance(error, ProviderError) and not getattr(error, "billing_required", False) and re.search(r"quota|usage limit|rate.?limit|insufficient credits|out of credits|credits depleted", str(error), re.I) and not self._closing:
                     retry_at, retry_kind = self._quota_retry_time(error, config["policy"])
                     pending = {"kind": "quota", "provider": conversation["provider"], "role": "coordinator", "reason": str(error), "retry_at": retry_at, "retry_kind": retry_kind, "message_id": message_id}
                     self.store.execute("UPDATE messages SET status='waiting_for_quota',pending_action_json=? WHERE id=?", (encode(pending), message_id))
@@ -1434,7 +1487,7 @@ class Controller:
             "overrides": config.get("conversation_settings", {}).get("settings", {}),
             "policy": config["routing"], "models": [{"provider": profile["provider"], "status": profile["catalogue_status"], "message": profile["catalogue_message"], "models": profile["model_options"]} for profile in conversation_options(config)["profiles"]],
         }
-        prompt = message + "\n\n" + purpose + "\nReply directly. Discuss disagreement on its merits and select the next action. Use ask_user only for information or authority that is actually missing. A quota fallback must preserve quality and the required model strengths; otherwise choose wait. No paid services or credits.\n\nContext:\n" + encode(context)
+        prompt = message + "\n\n" + purpose + "\nReply directly. Discuss disagreement on its merits and select the next action. Use ask_user only for information or authority that is actually missing. A quota fallback must preserve quality and the required model strengths; otherwise choose wait. Prefer adequate available models for routine work; reserve scarce premium models for specific difficult decisions. Use existing evidence rather than repeating broad investigations. No paid services or credits.\n\nContext:\n" + encode(context)
         lock = self._conversation_locks.setdefault(conversation["id"] if conversation else "task:" + task["id"], asyncio.Lock())
         async with lock:
             key = "coordinator:" + provider
@@ -1577,7 +1630,7 @@ class Controller:
         if unit and provider and provider != task["config"]["roles"]["coordinator"]:
             try:
                 problem = "cannot safely exclude credit spending" if wait_kind == "billing" else "reached a usage limit"
-                decision = await self._consult(task, unit, str(error), cancel, purpose=f"The {role} provider {provider} {problem}. Reroute only if an available subscription model preserves the required quality and strengths. Set quality_preserved true only with a reason; otherwise wait. Do not remove a required stage. Already unavailable in this cycle: " + encode(failures))
+                decision = await self._consult(task, unit, str(error), cancel, purpose=f"The {role} provider {provider} {problem}. Reroute only if an available subscription model preserves the required quality and strengths. Set quality_preserved true only with a reason; otherwise wait. Do not remove a required stage. Already unavailable in this cycle: " + encode(failures) + (" The entire provider subscription allowance is exhausted; choose a different provider, not another model on that account." if getattr(error, "quota_scope", None) == "provider" else ""))
                 if decision["action"] == "reroute" and decision.get("quality_preserved") is True:
                     candidate_unit = copy.deepcopy(unit)
                     self._change_route(task, candidate_unit, decision, persist=False)
@@ -1587,6 +1640,12 @@ class Controller:
                     target_profiles = [[name, candidate_unit["provider_profiles"][name]["model"], candidate_unit["provider_profiles"][name]["effort"]] for name in targets]
                     changed = failed not in target_profiles
                     available = all(key not in failures and any(option["id"] == key[1] and option.get("availability") == "available" for option in model_options(task["config"], key[0])) for key in target_profiles)
+                    # A workspace-wide Codex exhaustion applies to its other
+                    # models as well. A different model on that account is not
+                    # an available replacement until included usage resets.
+                    exhausted_provider = getattr(error, "quota_scope", None) == "provider"
+                    if exhausted_provider and any(key[0] == provider for key in target_profiles):
+                        available = False
                     if preserved_stage and changed and available:
                         if role == "implementer":
                             candidate_unit["pending_candidate"] = None
@@ -1801,7 +1860,7 @@ class Controller:
             if status == "blocked" and isinstance(error, ProviderError) and getattr(error, "billing_required", False):
                 if await self._wait_or_switch(task, error, cancel, wait_kind="billing"):
                     return
-            elif status == "blocked" and isinstance(error, ProviderError) and re.search(r"quota|usage limit|rate.?limit|insufficient credits", detail, re.I):
+            elif status == "blocked" and isinstance(error, ProviderError) and re.search(r"quota|usage limit|rate.?limit|insufficient credits|out of credits|credits depleted", detail, re.I):
                 if await self._wait_or_switch(task, error, cancel):
                     return
                 status = "interrupted" if self._closing else "cancelled" if cancel.is_set() else "waiting_for_quota"

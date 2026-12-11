@@ -1,6 +1,8 @@
 import { App } from "@modelcontextprotocol/ext-apps";
 import { renderMessageContent } from "./markdown";
 import { VoiceControls } from "./voice";
+import { MessageActions } from "./message-actions";
+import { activityCard, updateActivityTimes } from "./live-activity";
 import { Connections, nodePath } from "./connections";
 import { applyHostLayout } from "./host-layout";
 import { ChatDrafts, defaultSettings, normaliseSettings, type ChatSettings, type Attachment } from "./chat-state";
@@ -159,6 +161,17 @@ async function callAt(nodeId: string, name: string, args: Value = {}): Promise<V
 const call = (name: string, args: Value = {}) => callAt(selectedNode, name, args);
 const connections = new Connections(localFetch, () => ({ nodeId: selectedNode, name: nodeName(), embedded, profiles: optionsFor().profiles || [], nodes }));
 const voice = new VoiceControls(() => ({ scope: operationKey(drafts.active), embedded }), () => renderHeader());
+const messageActions = new MessageActions($("messages"), (text, author) => {
+    const input = $<HTMLTextAreaElement>("message-input");
+    if (input.disabled) return;
+    // A quote is only draft text; no message is sent without the user.
+    const quoted = "> " + author + "\n" + text.split("\n").map(line => "> " + line).join("\n");
+    input.value += (input.value ? (input.value.endsWith("\n") ? "\n" : "\n\n") : "") + quoted + "\n\n";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+}, showError, () => renderConversation());
+setInterval(updateActivityTimes, 1000);
 const chatSettings = new ChatSettingsEditor(call, () => {
     const nodeId = selectedNode;
     return { key: drafts.active, scope: nodeId, projectId: projectFor()?.id, conversation: currentChat(), settings: settingsFor(), promptOverrides: drafts.get().promptOverrides, options: optionsFor(), call: (name: string, args: Value = {}) => callAt(nodeId, name, args) };
@@ -197,40 +210,181 @@ function saveDraft() { drafts.update(drafts.active, { message: $<HTMLTextAreaEle
 function closeNavigation() { $("workspace").classList.remove("show-navigation"); $("menu-button").setAttribute("aria-expanded", "false"); }
 function closeProjectPicker() { $("project-popover").hidden = true; $("project-chip").setAttribute("aria-expanded", "false"); }
 function resizeComposer() { const input = $<HTMLTextAreaElement>("message-input"); input.style.height = "auto"; input.style.height = `${Math.max(76, Math.min(230, input.scrollHeight))}px`; }
+let searchResults = new Map<string, Value>();
+let searchIdentity = "", searchSignature = "", searchError = "";
+let searchPending = false, searchGeneration = 0;
+let searchTimer: ReturnType<typeof setTimeout> | undefined;
+let searchMatchIndex = -1;
+const collapsedProjects = new Set<string>();
+try {
+    for (const key of JSON.parse(localStorage.getItem("relay-collapsed-projects") || "[]")) {
+        if (typeof key === "string") collapsedProjects.add(key);
+    }
+} catch { /* Optional sidebar preferences. */ }
+function queryText() { return $<HTMLInputElement>("chat-search").value.trim(); }
+function folded(text: unknown) { return String(text || "").toLocaleLowerCase(); }
+function scheduleSearch() {
+    const query = queryText(), nodeId = selectedNode;
+    const identity = JSON.stringify([nodeId, query]);
+    const signature = JSON.stringify([identity, (snapshot.conversations || []).map((chat: Value) => [chat.id, chat.updated_at, chat.latest_message?.id])]);
+    if (signature === searchSignature) return;
+    if (searchTimer) clearTimeout(searchTimer);
+    const generation = ++searchGeneration;
+    if (identity !== searchIdentity) { searchResults = new Map(); searchMatchIndex = -1; }
+    searchIdentity = identity;
+    searchSignature = signature;
+    searchError = "";
+    searchPending = Boolean(query);
+    if (!query) { searchResults.clear(); return; }
+    searchTimer = setTimeout(async () => {
+        try {
+            const response = await callAt(nodeId, "harness_search_conversations", { query });
+            if (generation !== searchGeneration || nodeId !== selectedNode) return;
+            if (!Array.isArray(response.results)) throw new Error("The execution host does not support full-history search yet.");
+            searchResults = new Map(response.results.map((row: Value) => [row.conversation_id, row]));
+        } catch (error) {
+            if (generation !== searchGeneration || nodeId !== selectedNode) return;
+            searchError = errorText(error);
+        } finally {
+            if (generation === searchGeneration && nodeId === selectedNode) {
+                searchPending = false;
+                renderNavigation();
+                renderSearchNavigation(conversation?.id === drafts.active ? conversation.messages || [] : []);
+            }
+        }
+    }, 140);
+}
 function renderNavigation() {
-    const query = $<HTMLInputElement>("chat-search").value.trim().toLocaleLowerCase();
-    const rows = [...(snapshot.conversations || []).map((chat: Value) => ({ key: chat.id, title: chat.title || "Untitled chat", projectId: chat.project_id, updatedAt: chat.updated_at, status: chat.status, preview: chat.latest_message || "", draft: false })), ...drafts.unsentChats().map(draft => ({ key: draft.key, title: draft.title || draft.message.trim().split("\n")[0].slice(0, 80) || "New chat", projectId: draft.projectId, updatedAt: draft.updatedAt, status: "draft", preview: draft.message, draft: true }))];
+    scheduleSearch();
+    const query = folded(queryText());
+    const rows = [...(snapshot.conversations || []).map((chat: Value) => ({ key: chat.id, title: chat.title || "Untitled chat", projectId: chat.project_id, updatedAt: chat.updated_at, status: chat.status, preview: typeof chat.latest_message === "string" ? chat.latest_message : chat.latest_message?.content || "", draft: false })), ...drafts.unsentChats().map(draft => ({ key: draft.key, title: draft.title || draft.message.trim().split("\n")[0].slice(0, 80) || "New chat", projectId: draft.projectId, updatedAt: draft.updatedAt, status: "draft", preview: draft.message, draft: true }))];
     rows.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
     const list = $("conversations");
     list.replaceChildren();
+    const groups = new Map<string, { name: string; project?: Value; chats: typeof rows }>();
     let visible = 0;
     for (const chat of rows) {
         const project = (snapshot.projects || []).find((item: Value) => item.id === chat.projectId);
-        if (query && !`${chat.title} ${project?.name || ""} ${typeof chat.preview === "string" ? chat.preview : ""}`.toLocaleLowerCase().includes(query))
-            continue;
+        if (query && !searchResults.has(chat.key) && !folded([chat.title, project?.name, chat.preview].join(" ")).includes(query)) continue;
+        const groupKey = project?.id || chat.projectId || "general";
+        if (!groups.has(groupKey)) groups.set(groupKey, { name: project?.name || (chat.projectId ? "Project" : "General"), project, chats: [] });
+        groups.get(groupKey)!.chats.push(chat);
         visible++;
-        const button = node("button", "", `chat-item ${chat.key === drafts.active ? "selected" : ""}`);
-        const title = node("span", chat.title, "chat-title");
-        const progress = (snapshot.tasks || []).find((task: Value) => task.conversation_id === chat.key && [...runningStates, "blocked", "interrupted", "ready", "waiting_for_quota", "waiting_for_approval"].includes(task.status));
-        const state = progress?.status || chat.status;
-        const heading = node("span", "", "chat-item-heading");
-        heading.append(title);
-        if ([...runningStates, "processing", "blocked", "interrupted", "ready", "waiting_for_quota", "waiting_for_approval"].includes(state)) {
-            const dot = status(state);
-            dot.title = dot.textContent || "";
-            dot.classList.add("chat-indicator");
-            dot.setAttribute("aria-label", dot.title);
-            heading.append(dot);
-        }
-        button.append(heading, node("span", `${project?.name || "No project"}${chat.draft ? " · Draft" : ""}`, "chat-project"));
-        if (chat.key === drafts.active)
-            button.setAttribute("aria-current", "page");
-        button.onclick = () => selectChat(chat.key).catch(showError);
-        list.append(button);
     }
-    $("chat-count").textContent = rows.length ? String(rows.length) : "";
-    if (!visible)
-        list.append(node("p", query ? "No matching chats." : "Your conversations will appear here.", "empty-chat-list"));
+    for (const [groupKey, group] of groups) {
+        const section = node("section", "", "chat-group");
+        const preferenceKey = operationKey("group:" + groupKey);
+        const expanded = Boolean(query) || !collapsedProjects.has(preferenceKey);
+        const toggle = node("button", "", "chat-group-toggle");
+        toggle.type = "button";
+        toggle.title = group.project?.path || group.name;
+        toggle.setAttribute("aria-expanded", String(expanded));
+        toggle.append(icon("chevron"), icon(group.project ? "folder" : "chat"), node("span", group.name, "chat-group-name"), node("span", String(group.chats.length), "chat-group-count"));
+        toggle.onclick = () => {
+            if (collapsedProjects.has(preferenceKey)) collapsedProjects.delete(preferenceKey);
+            else collapsedProjects.add(preferenceKey);
+            try { localStorage.setItem("relay-collapsed-projects", JSON.stringify([...collapsedProjects])); } catch {}
+            renderNavigation();
+        };
+        section.append(toggle);
+        const groupList = node("div", "", "chat-group-chats");
+        groupList.hidden = !expanded;
+        for (const chat of group.chats) {
+            const button = node("button", "", `chat-item ${chat.key === drafts.active ? "selected" : ""}`);
+            const title = node("span", chat.title, "chat-title");
+            const progress = (snapshot.tasks || []).find((task: Value) => task.conversation_id === chat.key && [...runningStates, "blocked", "interrupted", "ready", "waiting_for_quota", "waiting_for_approval"].includes(task.status));
+            const state = progress?.status || chat.status;
+            const heading = node("span", "", "chat-item-heading");
+            heading.append(title);
+            if ([...runningStates, "processing", "blocked", "interrupted", "ready", "waiting_for_quota", "waiting_for_approval"].includes(state)) {
+                const dot = status(state);
+                dot.title = dot.textContent || "";
+                dot.classList.add("chat-indicator");
+                dot.setAttribute("aria-label", dot.title);
+                heading.append(dot);
+            }
+            button.append(heading);
+            const match = query ? searchResults.get(chat.key) : undefined;
+            if (match?.snippet) {
+                const excerpt = node("span", match.snippet, "chat-match");
+                markMatches(excerpt, queryText());
+                button.append(excerpt, node("span", `${match.match_count} matching message${match.match_count === 1 ? "" : "s"}`, "chat-project"));
+            } else if (chat.draft) button.append(node("span", "Draft", "chat-project"));
+            if (chat.key === drafts.active) button.setAttribute("aria-current", "page");
+            button.onclick = async () => {
+                const scope = selectedNode, term = queryText();
+                try {
+                    await selectChat(chat.key);
+                    if (scope === selectedNode && term === queryText() && drafts.active === chat.key && match?.message_id) jumpToMessage(String(match.message_id));
+                } catch (error) { showError(error); }
+            };
+            groupList.append(button);
+        }
+        section.append(groupList);
+        list.append(section);
+    }
+    $("chat-count").textContent = rows.length ? String(query ? visible : rows.length) : "";
+    if (searchPending) list.append(node("p", "Searching saved messages…", "empty-chat-list"));
+    else if (searchError) list.append(node("p", "Message search unavailable: " + searchError, "empty-chat-list"));
+    else if (!visible) list.append(node("p", query ? "No matching chats or messages." : "Your conversations will appear here.", "empty-chat-list"));
+}
+function markMatches(body: HTMLElement, query: string) {
+    if (!query) return;
+    // Search is literal text, not a regular expression or executable markup.
+    const escaped = Array.from(query).map(character => "\\.^$*+?()[]{}|".includes(character) ? "\\" + character : character).join("");
+    const pattern = new RegExp(escaped, "giu");
+    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+    const nodes: Text[] = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode as Text);
+    for (const text of nodes) {
+        const value = text.data;
+        const matches = [...value.matchAll(pattern)];
+        if (!matches.length) continue;
+        const fragment = document.createDocumentFragment();
+        let cursor = 0;
+        for (const match of matches) {
+            const start = match.index!;
+            fragment.append(document.createTextNode(value.slice(cursor, start)), node("mark", match[0], "search-highlight"));
+            cursor = start + match[0].length;
+        }
+        fragment.append(document.createTextNode(value.slice(cursor)));
+        text.replaceWith(fragment);
+    }
+}
+function matchingMessages(messages: Value[]) {
+    const query = folded(queryText());
+    if (!query) return [];
+    const remote = searchResults.get(drafts.active);
+    const remoteIds = new Set((remote?.match_ids || (remote?.message_id ? [remote.message_id] : [])).map(String));
+    return messages.filter((message: Value) => folded(message.content).includes(query) || remoteIds.has(String(message.id))).map((message: Value) => String(message.id));
+}
+function jumpToMessage(id: string) {
+    const article = [...$("messages").querySelectorAll<HTMLElement>("article[data-message-id]")].find(element => element.dataset.messageId === id);
+    if (!article) return;
+    const messages = conversation?.id === drafts.active ? conversation.messages || [] : [];
+    searchMatchIndex = matchingMessages(messages).indexOf(id);
+    for (const element of $("messages").querySelectorAll(".search-current")) element.classList.remove("search-current");
+    article.classList.add("search-current");
+    article.scrollIntoView?.({ block: "center", behavior: "auto" });
+    renderSearchNavigation(messages);
+}
+function renderSearchNavigation(messages: Value[]) {
+    const bar = $("chat-search-navigation");
+    const ids = matchingMessages(messages);
+    bar.hidden = !queryText() || !ids.length;
+    bar.replaceChildren();
+    if (bar.hidden) return;
+    const index = Math.max(0, Math.min(searchMatchIndex < 0 ? ids.length - 1 : searchMatchIndex, ids.length - 1));
+    bar.append(node("span", `${index + 1} of ${ids.length} matching messages`, "search-position"));
+    for (const [label, offset] of [["Previous", -1], ["Next", 1]] as const) {
+        const button = node("button", label, "quiet");
+        button.disabled = ids.length < 2;
+        button.onclick = () => jumpToMessage(ids[(index + offset + ids.length) % ids.length]);
+        bar.append(button);
+    }
+    const clear = node("button", "Clear", "quiet");
+    clear.onclick = () => { $<HTMLInputElement>("chat-search").value = ""; renderNavigation(); renderConversation(); };
+    bar.append(clear);
 }
 function externalChat() { return currentChat()?.provider === "external"; }
 function renderHeader() {
@@ -271,6 +425,7 @@ function renderHeader() {
     renderAttachments();
 }
 function renderWelcome() {
+    $("chat-search-navigation").hidden = true;
     const welcome = node("section", "", "welcome");
     const mark = node("div", "", "welcome-mark");
     mark.append(icon("spark"));
@@ -283,12 +438,15 @@ function renderConversation() {
     const tasks: Value[] = (snapshot.tasks || []).filter((task: Value) => task.conversation_id === drafts.active);
     const messages = chat?.messages || [];
     if (chat) voice.observe(operationKey(drafts.active), messages);
-    const version = JSON.stringify([drafts.active, messages, tasks, tasks.map(task => [openDetails.has(task.id), taskDetails.get(task.id), taskDiffs.get(task.id)]), [...taskActions]]);
-    if (version === renderedVersion)
+    const version = JSON.stringify([drafts.active, queryText(), messages, tasks, tasks.map(task => [openDetails.has(task.id), taskDetails.get(task.id), taskDiffs.get(task.id)]), [...taskActions]]);
+    if (version === renderedVersion || messageActions.holds()) {
+        renderLiveActivity();
         return;
+    }
     renderedVersion = version;
     if (!messages.length && !tasks.length) {
         renderWelcome();
+        renderLiveActivity();
         return;
     }
     const container = $("messages");
@@ -306,7 +464,9 @@ function renderConversation() {
         const message = item.value;
         const role = message.role || "assistant";
         const article = node("article", "", `message ${role} ${["queued", "processing"].includes(message.status) ? "pending" : ""}`);
-        const label = node("div", role === "user" ? "You" : role === "system" ? "Relay" : providerLabel(chat?.provider || "agy"), "message-label");
+        article.dataset.messageId = String(message.id ?? item.index);
+        const author = role === "user" ? "You" : role === "system" ? "Relay" : providerLabel(chat?.provider || "agy");
+        const label = node("div", author, "message-label");
         if (role === "assistant")
             label.prepend(icon("spark"));
         if (message.status && message.status !== "completed")
@@ -331,7 +491,9 @@ function renderConversation() {
                             throw new Error("The host could not open this link.");
                     }).catch(showError);
                 });
+            markMatches(body, queryText());
             article.append(body);
+            messageActions.attach(article, label, body, String(message.content || ""), author, !externalChat());
         }
         const blocker = message.pending_action;
         if (role === "system" && blocker?.kind === "permission") {
@@ -367,7 +529,56 @@ function renderConversation() {
         if (attachments.length) { const files = node("div", "", "message-attachments"); for (const attachment of attachments) files.append(attachmentElement(attachment)); article.append(files); }
         container.append(article);
     }
+    renderSearchNavigation(messages);
+    renderLiveActivity();
     container.scrollTop = nearBottom ? container.scrollHeight : oldScroll;
+}
+function renderLiveActivity() {
+    const container = $("messages");
+    const chat = conversation?.id === drafts.active ? conversation : null;
+    const calls: Value[] = (snapshot.active_activity || []).filter((call: Value) => call.conversation_id === drafts.active);
+    const tasks: Value[] = (snapshot.tasks || []).filter((task: Value) => task.conversation_id === drafts.active);
+    const roleLabels: Record<string, string> = { planner: "Planning", implementer: "Implementing", reviewer: "Reviewing", coordinator: "Coordinating" };
+    for (const card of container.querySelectorAll<HTMLElement>(".work-card[data-task-id]")) {
+        const task = tasks.find(item => item.id === card.dataset.taskId);
+        if (!task) continue;
+        const area = card.querySelector<HTMLElement>(".work-live-activity");
+        if (!area) continue;
+        const active = calls.filter(call => call.task_id === task.id);
+        const signature = JSON.stringify([active, task.status, task.unit_index]);
+        if (area.dataset.activitySignature === signature) continue;
+        area.dataset.activitySignature = signature;
+        area.replaceChildren();
+        const running = runningStates.includes(task.status);
+        if (!running && !active.length) { area.hidden = true; continue; }
+        area.hidden = false;
+        if (active.length) {
+            for (const call of active) {
+                area.append(activityCard(call, { title: providerLabel(call.provider) + " · " + (roleLabels[call.role] || "Working") }));
+            }
+        } else {
+            area.append(activityCard(undefined, { title: status(task.status).textContent || "Working", startedAt: task.updated_at || task.created_at }));
+        }
+    }
+    const pending = [...(chat?.messages || [])].reverse().find((message: Value) => ["queued", "processing", "waiting_for_quota"].includes(message.status));
+    const reply = calls.find(call => !call.task_id || !tasks.some(task => task.id === call.task_id));
+    let area = container.querySelector<HTMLElement>(".reply-live-activity");
+    if (!pending && !reply) { area?.remove(); return; }
+    if (!area) {
+        area = node("section", "", "reply-live-activity");
+        container.append(area);
+        container.parentElement!.classList.remove("empty-chat");
+    }
+    const signature = JSON.stringify([pending?.id, pending?.status, reply]);
+    if (area.dataset.activitySignature === signature) return;
+    area.dataset.activitySignature = signature;
+    const waiting = pending?.status === "waiting_for_quota";
+    area.replaceChildren(activityCard(reply, {
+        title: waiting ? "Waiting for subscription quota" : pending?.status === "queued" && !reply ? "Message queued" : providerLabel(reply?.provider || chat?.provider || "agy") + " · Preparing reply",
+        model: $("composer-provider-detail").textContent || "",
+        startedAt: pending?.created_at,
+        pending: !waiting,
+    }));
 }
 function renderWork(task: Value) {
     const card = node("article", "", "work-card");
@@ -380,6 +591,17 @@ function renderWork(task: Value) {
     card.append(heading, node("h3", title.length > 160 ? `${title.slice(0, 159).trimEnd()}…` : title, "work-title"));
     if (currentUnit?.implementer)
         card.append(node("p", recordedTeam(currentUnit), "work-team"));
+    if (task.progress?.total_units) {
+        const progress = node("div", "", "work-increment-progress");
+        const total = task.progress.total_units;
+        const completed = task.progress.completed_units || 0;
+        const meter = node("progress");
+        meter.max = total; meter.value = completed;
+        meter.setAttribute("aria-label", "Completed implementation increments");
+        progress.append(node("span", `Increment ${Math.min((task.progress.current_unit_index ?? completed) + 1, total)} of ${total} · ${completed} complete`), meter);
+        card.append(progress);
+    }
+    card.append(node("div", "", "work-live-activity"));
     const approval = task.pending_action;
     const problem = approval?.kind === "permission"
         ? `${approval.provider ? providerLabel(approval.provider) : "The provider"} needs permission to continue. Review Details, resolve the required access in the provider client, then resume.`
@@ -554,6 +776,7 @@ async function taskMutation(taskId: string, name: string, args: Value) {
 function runTaskAction(name: string, taskId: string) { return taskMutation(taskId, name, { task_id: taskId }); }
 function resolveApproval(taskId: string, approvalId: string, decision: string) { return taskMutation(taskId, "harness_resolve_approval", { approval_id: approvalId, decision }); }
 async function selectChat(key: string, saveCurrent = true) {
+    messageActions.clear(); searchMatchIndex = -1;
     voice.cancelAll();
     if (saveCurrent)
         saveDraft();
@@ -819,7 +1042,7 @@ $<HTMLTextAreaElement>("message-input").onkeydown = event => {
     }
 };
 $("new-chat").onclick = () => { voice.cancelAll(); saveDraft(); const key = drafts.newChat(); selectChat(key, false).catch(showError); $<HTMLTextAreaElement>("message-input").focus(); };
-$("chat-search").oninput = renderNavigation;
+$("chat-search").oninput = () => { messageActions.clear(); renderNavigation(); renderConversation(); };
 $("project-chip").onclick = () => $("project-popover").hidden ? openProjectPicker() : closeProjectPicker();
 $("close-project-popover").onclick = closeProjectPicker;
 $("open-folder").onclick = () => pickFolder("open");
@@ -1015,6 +1238,7 @@ function renderNodes() {
 async function switchNode(nodeId: string) {
     if (nodeId === selectedNode) return;
     if (!nodes.some(item => item.id === nodeId)) throw new Error("That execution node is not connected here.");
+    messageActions.clear(); searchMatchIndex = -1;
     voice.cancelAll();
     saveDraft();
     projectTarget = null;

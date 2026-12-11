@@ -597,3 +597,24 @@ def test_isolated_review_can_run_native_checks_without_edit_tools(tmp_path, monk
     assert "command(cargo check --locked)" in permissions["allow"]
     assert "command(git push)" in permissions["deny"]
     assert "write_file(*)" in permissions["deny"]
+
+
+def test_codex_workspace_out_of_credits_is_a_subscription_quota_failure(tmp_path):
+    receipt = _Receipt(ProviderSpec("codex", "codex"), ProviderRequest("task", tmp_path, "planner"))
+    receipt.add(result_events("codex")[0])
+    receipt.add({"type": "error", "message": "Your workspace is out of credits. Add credits to continue."})
+    receipt.add({"type": "turn.failed", "error": {"message": "Your workspace is out of credits. Add credits to continue."}})
+    with pytest.raises(ProviderBlocked, match="out of credits") as raised:
+        receipt.finish(1, "")
+    assert raised.value.quota_scope == "provider"
+
+
+def test_exhausted_codex_subscription_preflight_preserves_reported_reset(monkeypatch):
+    from ai_orchestrator.harness import model_catalogue
+    async def read(executable):
+        return {"ordinaryUsageAllowed": False, "rateLimits": {"primary": {"usedPercent": 100, "resetsAt": 1797003754}, "secondary": {"usedPercent": 38}}}
+    monkeypatch.setattr(model_catalogue, "read_codex_limits", read)
+    with pytest.raises(ProviderBlocked) as raised:
+        asyncio.run(providers._codex_subscription_preflight(ProviderSpec("codex", "codex"), None, None))
+    assert raised.value.quota_scope == "provider"
+    assert raised.value.retry_at_epoch == 1797003754

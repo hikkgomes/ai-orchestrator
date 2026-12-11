@@ -1591,3 +1591,120 @@ test('permission-blocked conversations show the actual denied actions and retry 
         assert.equal(f.calls.some(item => item.name === 'harness_send_message'), false);
     } finally { f.close(); }
 });
+
+
+test('project groups organise chats, keep drafts and allow full-history search results to jump to earlier messages', async () => {
+    const state = initial(), first = chat('c1', 'p1', 'Data ingestion'), second = chat('c2', 'p2', 'Risk analysis');
+    const general = chat('c3', null, 'General question');
+    first.messages = [
+        { id: 11, role: 'user', content: 'Old discussion about [literal] search.', status: 'completed', created_at: '2026-12-04T10:01:00Z' },
+        { id: 12, role: 'assistant', content: 'Earlier result: [literal].', status: 'completed', created_at: '2026-12-04T10:02:00Z' },
+        { id: 13, role: 'assistant', content: 'Newest reply is unrelated.', status: 'completed', created_at: '2026-12-04T10:03:00Z' },
+    ];
+    first.latest_message = first.messages.at(-1);
+    state.conversations = [first, second, general];
+    const f = await fixture({ state, handler: (name, args) => {
+        if (name === 'harness_search_conversations') return { results: args.query === '[literal]' ? [{ conversation_id: 'c1', message_id: 12, match_count: 2, snippet: 'Earlier result: [literal].' }] : [] };
+    } });
+    try {
+        const headers = () => [...f.document.querySelectorAll('.chat-group-toggle')];
+        assert.deepEqual(headers().map(x => x.querySelector('.chat-group-name').textContent), ['Invest Tracker', 'Trading Bot', 'General']);
+        headers()[0].click();
+        assert.equal(headers()[0].getAttribute('aria-expanded'), 'false');
+        assert.equal(headers()[0].nextElementSibling.hidden, true);
+        type(f, 'chat-search', '[literal]');
+        await until(() => f.document.querySelector('.chat-match')?.textContent.includes('[literal]'));
+        assert.equal(f.document.querySelectorAll('.chat-item').length, 1);
+        assert.equal(f.document.querySelector('.chat-group-toggle').getAttribute('aria-expanded'), 'true');
+        await select(f, 'Data ingestion');
+        await until(() => f.document.querySelector('.search-current')?.dataset.messageId === '12');
+        assert.equal(f.document.querySelectorAll('.message-content mark').length, 2);
+        assert.match(f.document.querySelector('#chat-search-navigation').textContent, /2 of 2/);
+        [...f.document.querySelectorAll('#chat-search-navigation button')].find(x => x.textContent === 'Previous').click();
+        assert.equal(f.document.querySelector('.search-current').dataset.messageId, '11');
+        type(f, 'chat-search', '');
+        assert.equal(headers()[0].getAttribute('aria-expanded'), 'false');
+        assert.equal(f.document.querySelectorAll('.message-content mark').length, 0);
+    } finally { f.close(); }
+});
+
+test('message actions quote selected text into the saved draft and use the native clipboard without sending', async () => {
+    const state = initial(), c = chat('c1', 'p1', 'Message actions');
+    c.messages = [{ id: 11, role: 'assistant', content: 'Keep **this phrase** in the response.\n\nSecond paragraph.', status: 'completed', created_at: '2026-12-04T10:01:00Z' }];
+    state.conversations = [c];
+    const copied = [];
+    const f = await fixture({ state, setup: window => {
+        window.relayDesktop = { copyText: async text => { copied.push(text); return { ok: true }; }, notify() {}, setBadge() {}, requestNotifications() {}, openExternal() {} };
+    } });
+    try {
+        await select(f, 'Message actions');
+        await until(() => f.document.querySelector('.message-actions'));
+        type(f, 'message-input', 'My existing draft');
+        const body = f.document.querySelector('.message-content');
+        const strong = body.querySelector('strong');
+        const range = f.document.createRange();
+        range.selectNodeContents(strong);
+        f.document.getSelection().removeAllRanges();
+        f.document.getSelection().addRange(range);
+        const context = new f.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 45, clientY: 45 });
+        assert.equal(strong.dispatchEvent(context), false);
+        assert.equal(context.defaultPrevented, true);
+        const menu = f.document.querySelector('.message-context-menu');
+        [...menu.querySelectorAll('button')].find(x => x.textContent === 'Copy selection').click();
+        await until(() => copied.length === 1 && !f.document.querySelector('.message-context-menu'));
+        assert.deepEqual(copied, ['this phrase']);
+        f.document.getSelection().addRange(range);
+        strong.dispatchEvent(new f.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+        [...f.document.querySelectorAll('.message-context-menu button')].find(x => x.textContent === 'Quote selection').click();
+        const value = 'My existing draft\n\n> Gemini\n> this phrase\n\n';
+        assert.equal(f.document.querySelector('#message-input').value, value);
+        const persisted = JSON.parse(f.window.localStorage.getItem('relay-chat-drafts-v1'));
+        assert.equal(persisted.items[persisted.active].message, value);
+        assert.equal(f.calls.some(item => item.name === 'harness_send_message'), false);
+        f.document.querySelector('[aria-label="Copy message"]').click();
+        await until(() => copied.length === 2);
+        assert.equal(copied[1], c.messages[0].content);
+    } finally { f.close(); }
+});
+
+test('reply activity displays actual model and native progress without replacing a selected message', async () => {
+    const state = initial(), c = chat('c1', 'p1', 'Live activity');
+    c.status = 'processing';
+    c.messages = [
+        { id: 11, role: 'assistant', content: 'Earlier text to select.', status: 'completed', created_at: '2026-12-04T10:01:00Z' },
+        { id: 12, role: 'user', content: 'Inspect the repository.', status: 'processing', created_at: '2026-12-04T10:02:00Z' },
+    ];
+    state.conversations = [c];
+    state.active_activity = [{ id: 'call', conversation_id: 'c1', task_id: null, provider: 'agy', role: 'coordinator', model: 'gemini-test', effort: 'high', started_at: new Date().toISOString(), last_update_at: new Date().toISOString(), label: 'Reading project files', updates: 3, recent: [{label:'Native session connected',count:1},{label:'Reading project files',count:2}] }];
+    let changed = false;
+    const f = await fixture({ state, handler: name => {
+        if (name === 'harness_events' && changed) return {events:[{id:1,type:'provider.progress'}],next_cursor:1};
+    } });
+    try {
+        await select(f, 'Live activity');
+        await until(() => f.document.querySelector('.reply-live-activity'));
+        const activity = f.document.querySelector('.reply-live-activity');
+        assert.match(activity.textContent, /gemini-test/);
+        assert.match(activity.textContent, /Reading project files/);
+        assert.match(activity.textContent, /3 client updates/);
+        assert.match(activity.textContent, /Last update/);
+        assert.equal(activity.querySelector('.activity-glyph').classList.contains('running'), true);
+        const original = f.document.querySelector('[data-message-id="11"] .message-content');
+        const range = f.document.createRange();
+        range.selectNodeContents(original);
+        f.document.getSelection().addRange(range);
+        const selectedText = f.document.getSelection().toString();
+        assert.equal(selectedText.trim(), "Earlier text to select.");
+        state.active_activity[0].label = 'Running a command';
+        state.active_activity[0].updates = 4;
+        c.messages.push({id:13,role:'assistant',content:'A new update.',status:'processing',created_at:'2026-12-04T10:03:00Z'});
+        changed = true;
+        await new Promise(resolve => setTimeout(resolve, 1650));
+        await until(() => f.document.querySelector('.reply-live-activity')?.textContent.includes('Running a command'));
+        assert.equal(f.document.querySelector('[data-message-id="11"] .message-content'), original);
+        assert.equal(f.document.getSelection().toString(), selectedText);
+        f.document.getSelection().removeAllRanges();
+        f.document.dispatchEvent(new f.window.Event('selectionchange'));
+        await until(() => f.document.querySelector('[data-message-id="13"]'));
+    } finally { f.close(); }
+});

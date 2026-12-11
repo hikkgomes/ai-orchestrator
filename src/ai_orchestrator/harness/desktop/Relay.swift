@@ -210,6 +210,7 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
               notify: payload => window.webkit.messageHandlers.relayDesktop.postMessage({...payload, action:'notify'}),
               requestNotifications: () => window.webkit.messageHandlers.relayDesktopRequests.postMessage({action:'requestNotifications'}),
               refreshSession: () => window.webkit.messageHandlers.relayDesktopRequests.postMessage({action:'refreshSession'}),
+              copyText: text => window.webkit.messageHandlers.relayDesktopRequests.postMessage({action:'copyText', text}),
               voice: options => window.webkit.messageHandlers.relayDesktopRequests.postMessage({...options, action:'voice'}),
               pickFolder: options => window.webkit.messageHandlers.relayDesktopRequests.postMessage({...options, action:'pickFolder'}),
               setBadge: count => window.webkit.messageHandlers.relayDesktop.postMessage({action:'badge', count}),
@@ -453,6 +454,12 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
             default: replyHandler(nil, "Unsupported voice request."); return
             }
             replyHandler(["ok": true], nil)
+        } else if action == "copyText" {
+            guard let text = value["text"] as? String else { replyHandler(nil, "No text to copy."); return }
+            let board = NSPasteboard.general
+            board.clearContents()
+            if board.setString(text, forType: .string) { replyHandler(["ok": true], nil) }
+            else { replyHandler(nil, "The text could not be copied.") }
         } else if action == "refreshSession" {
             refreshSession(replyHandler: replyHandler)
         } else if action == "requestNotifications" {

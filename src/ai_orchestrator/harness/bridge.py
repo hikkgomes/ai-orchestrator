@@ -60,6 +60,9 @@ def owner_tools() -> list[types.Tool]:
             "conversation_id": {"type": "string", "minLength": 1, "maxLength": 256},
             "project_id": {"type": "string", "minLength": 1, "maxLength": 256},
         }, ["conversation_id", "project_id"], True),
+        ("harness_search_conversations", "Search full saved conversation text, titles and projects.", {
+            "query": {"type": "string"},
+        }, ["query"], False),
         ("harness_retry_message", "Retry the latest permission-blocked message without changing permissions or duplicating the request.", {
             "conversation_id": {"type": "string", "minLength": 1, "maxLength": 256},
             "message_id": {"type": "integer", "minimum": 1},

@@ -109,7 +109,7 @@ _HARNESS_PLUGIN_ID = "ai-harness@henrique-harness"
 _BLOCKED = re.compile(
     r"authentication required|not logged in|please (?:log|sign) in|login required|"
     r"unauthenticated|invalid (?:api key|authentication)|quota (?:exceeded|exhausted)|"
-    r"usage limit|rate.?limit|insufficient credits|payment required|subscription required",
+    r"usage limit|rate.?limit|insufficient credits|out of credits|credits depleted|payment required|subscription required",
     re.I,
 )
 _DENIED = re.compile(
@@ -399,7 +399,10 @@ class _Receipt:
         if exit_code or self.errors or not self.completed:
             reason = "; ".join(self.errors) or stderr.strip()[-1800:] or "Provider exited without a successful terminal result"
             cls = ProviderBlocked if _BLOCKED.search(reason) else ProviderError
-            raise cls(reason, **detail)
+            error = cls(reason, **detail)
+            if self.spec.provider == "codex" and re.search(r"workspace.{0,80}(?:out of credits|credits depleted)", reason, re.I):
+                error.quota_scope = "provider"
+            raise error
         if not self.session_id:
             raise ProviderError("Provider completed without an attributable session ID", **detail)
         if self.request.schema is not None:
@@ -539,7 +542,19 @@ async def _codex_subscription_preflight(spec: ProviderSpec, cancel_event: asynci
         except Exception as error:
             raise ProviderBlocked("Cannot verify Codex subscription quota. No model work was started.", provider="codex") from error
         if response.get("ordinaryUsageAllowed") is not True:
-            raise ProviderBlocked("Codex ordinary subscription quota is unavailable or exhausted. Credits, reserve allowances and earned resets were not used.", provider="codex")
+            error = ProviderBlocked("Codex ordinary subscription quota is unavailable or exhausted. Credits, reserve allowances and earned resets were not used.", provider="codex")
+            account = response.get("rateLimits")
+            if isinstance(account, dict):
+                exhausted = [account.get(name) for name in ("primary", "secondary")
+                             if isinstance(account.get(name), dict)
+                             and isinstance(account[name].get("usedPercent"), (int, float))
+                             and account[name]["usedPercent"] >= 100]
+                resets = [window["resetsAt"] for window in exhausted if isinstance(window.get("resetsAt"), (int, float))]
+                if resets:
+                    error.retry_at_epoch = max(resets)
+                if exhausted:
+                    error.quota_scope = "provider"
+            raise error
         account_limits = response.get("rateLimits")
         if not isinstance(account_limits, dict):
             raise ProviderBlocked("Codex returned invalid subscription quota metadata. No model work was started.", provider="codex")
@@ -569,6 +584,9 @@ async def _codex_subscription_preflight(spec: ProviderSpec, cancel_event: asynci
         await _callback(on_event, {"type": "subscription.quota", "provider": "codex", "windows": [{key: value for key, value in snapshot.items() if key in {"limitId", "primary", "secondary", "spendControlReached", "rateLimitReachedType"}} for snapshot in snapshots]})
         if exhausted:
             error = ProviderBlocked("Codex included subscription usage limit reached. Credits and earned quota resets were not used.", provider="codex")
+            if any(isinstance(account_limits.get(name), dict) and isinstance(account_limits[name].get("usedPercent"), (int, float))
+                   and account_limits[name]["usedPercent"] >= 100 for name in ("primary", "secondary")):
+                error.quota_scope = "provider"
             resets = [window["resetsAt"] for window in exhausted if isinstance(window.get("resetsAt"), (int, float))]
             if resets:
                 error.retry_at_epoch = max(resets)

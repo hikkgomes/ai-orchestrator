@@ -492,6 +492,9 @@ def build_app(
     async def harness_upload_attachment(name: Identifier, data: str, content_type: str = "application/octet-stream") -> dict[str, Any]:
         return attachment_store.upload(name, data, content_type)
 
+    async def harness_search_conversations(query: str) -> dict[str, Any]:
+        return {"results": controller.search_conversations(query)}
+
     async def harness_retry_message(conversation_id: Identifier, message_id: Annotated[int, Field(ge=1)]) -> dict[str, Any]:
         return await controller.retry_message(conversation_id, message_id)
 
@@ -515,7 +518,7 @@ def build_app(
         harness_update_conversation_settings, harness_update_conversation_title,
         harness_attach_conversation_project, harness_upload_attachment,
         harness_resolve_approval, harness_retry_message,
-        harness_task_diff, harness_project_files, harness_project_file,
+        harness_task_diff, harness_project_files, harness_project_file, harness_search_conversations,
     ):
         dispatch[action.__name__] = validate_call(action)
 

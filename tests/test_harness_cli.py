@@ -379,7 +379,7 @@ async def test_mcp_bridge_preserves_protocol_and_ui_metadata_over_real_session(t
                 "harness_create_chat", "harness_conversation_settings",
                 "harness_update_conversation_settings", "harness_update_conversation_title",
                 "harness_attach_conversation_project", "harness_upload_attachment", "harness_task_diff",
-                "harness_project_files", "harness_project_file",
+                "harness_project_files", "harness_project_file", "harness_search_conversations",
                 "harness_resolve_approval", "harness_retry_message",
             }
             assert all(item.meta == {"ui": {"visibility": ["app"]}} for item in owner_tools.values())
@@ -403,6 +403,7 @@ async def test_mcp_bridge_preserves_protocol_and_ui_metadata_over_real_session(t
                 ("harness_upload_attachment", {"name": "spec.txt", "data": "c3BlYw==", "content_type": "text/plain"}),
                 ("harness_task_diff", {"task_id": "t1"}),
                 ("harness_project_files", {"project_id": "p1"}),
+                ("harness_search_conversations", {"query": "older message"}),
                 ("harness_project_file", {"project_id": "p1", "path": "README.md"}),
             ):
                 await session.call_tool(name, arguments)

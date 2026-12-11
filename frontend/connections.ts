@@ -6,6 +6,7 @@ type Request = (path: string, init?: RequestInit, timeout?: number) => Promise<V
 export type DesktopBridge = {
     pickFolder?(options: { purpose: "open" | "parent"; initialPath?: string }): Promise<{ status: string; path?: string; message?: string }>;
     refreshSession?(): Promise<{ authenticated: boolean }>;
+    copyText?(text: string): Promise<{ ok: boolean }>;
     voice?(request: { command: "speak" | "stopSpeech" | "startDictation" | "stopDictation" | "cancelDictation"; id: string; text?: string; language?: string }): Promise<unknown>;
     notify(options: { title: string; body: string; tag: string; conversationId?: string; nodeId?: string }): Promise<unknown> | unknown;
     requestNotifications(): Promise<unknown> | unknown;
