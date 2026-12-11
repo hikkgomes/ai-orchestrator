@@ -1,5 +1,6 @@
 import { App } from "@modelcontextprotocol/ext-apps";
 import { renderMessageContent } from "./markdown";
+import { VoiceControls } from "./voice";
 import { Connections, nodePath } from "./connections";
 import { applyHostLayout } from "./host-layout";
 import { ChatDrafts, defaultSettings, normaliseSettings, type ChatSettings, type Attachment } from "./chat-state";
@@ -157,6 +158,7 @@ async function callAt(nodeId: string, name: string, args: Value = {}): Promise<V
 }
 const call = (name: string, args: Value = {}) => callAt(selectedNode, name, args);
 const connections = new Connections(localFetch, () => ({ nodeId: selectedNode, name: nodeName(), embedded, profiles: optionsFor().profiles || [], nodes }));
+const voice = new VoiceControls(() => ({ scope: operationKey(drafts.active), embedded }), () => renderHeader());
 const chatSettings = new ChatSettingsEditor(call, () => {
     const nodeId = selectedNode;
     return { key: drafts.active, scope: nodeId, projectId: projectFor()?.id, conversation: currentChat(), settings: settingsFor(), promptOverrides: drafts.get().promptOverrides, options: optionsFor(), call: (name: string, args: Value = {}) => callAt(nodeId, name, args) };
@@ -169,6 +171,7 @@ const chatSettings = new ChatSettingsEditor(call, () => {
     else { renderHeader(); renderNavigation(); }
 });
 function showUnlock() {
+    voice.cancelAll();
     if (embedded) {
         connection(false);
         return;
@@ -249,9 +252,10 @@ function renderHeader() {
     $("composer-provider").textContent = identity;
     $("composer-provider-detail").textContent = selectedModel;
     const external = chat?.provider === "external";
+    voice.setBlocked(external || sending.has(operationKey(drafts.active)));
     $<HTMLTextAreaElement>("message-input").disabled = external;
     $<HTMLTextAreaElement>("message-input").placeholder = external ? "Continue in this chat's original interface." : "Message Gemini…";
-    $<HTMLButtonElement>("send-message").disabled = external || sending.has(operationKey(drafts.active)) || (!draft.message.trim() && !draft.attachments.length) || Boolean(uploading.get(operationKey(drafts.active)));
+    $<HTMLButtonElement>("send-message").disabled = external || voice.isRecording || sending.has(operationKey(drafts.active)) || (!draft.message.trim() && !draft.attachments.length) || Boolean(uploading.get(operationKey(drafts.active)));
     $("project-chip-label").textContent = project?.name || "Add project";
     $("project-chip").classList.toggle("attached", Boolean(project));
     $("project-chip").title = project?.path || "Choose a project for this chat";
@@ -278,6 +282,7 @@ function renderConversation() {
     const chat = conversation?.id === drafts.active ? conversation : null;
     const tasks: Value[] = (snapshot.tasks || []).filter((task: Value) => task.conversation_id === drafts.active);
     const messages = chat?.messages || [];
+    if (chat) voice.observe(operationKey(drafts.active), messages);
     const version = JSON.stringify([drafts.active, messages, tasks, tasks.map(task => [openDetails.has(task.id), taskDetails.get(task.id), taskDiffs.get(task.id)]), [...taskActions]]);
     if (version === renderedVersion)
         return;
@@ -307,6 +312,10 @@ function renderConversation() {
         if (message.status && message.status !== "completed")
             label.append(status(message.status));
         const attachments = message.attachments || message.metadata?.attachments || [];
+        if (role === "assistant" && message.status === "completed" && message.content) {
+            const read = voice.readButton(operationKey(drafts.active) + ":message:" + (message.id ?? item.index), message.content);
+            if (read) label.append(read);
+        }
         article.append(label);
         if (message.content || role !== "user" || !attachments.length) {
             const body = renderMessageContent(role, message.content || (message.status === "processing" ? "Thinking…" : "Waiting…"));
@@ -514,6 +523,7 @@ async function taskMutation(taskId: string, name: string, args: Value) {
 function runTaskAction(name: string, taskId: string) { return taskMutation(taskId, name, { task_id: taskId }); }
 function resolveApproval(taskId: string, approvalId: string, decision: string) { return taskMutation(taskId, "harness_resolve_approval", { approval_id: approvalId, decision }); }
 async function selectChat(key: string, saveCurrent = true) {
+    voice.cancelAll();
     if (saveCurrent)
         saveDraft();
     selectionRevision++;
@@ -549,6 +559,7 @@ async function refresh() {
     snapshot = next;
     if (!isDraft() && !(snapshot.conversations || []).some((chat: Value) => chat.id === drafts.active)) {
         saveDraft();
+        voice.cancelAll();
         drafts.newChat();
         conversation = null;
         $<HTMLTextAreaElement>("message-input").value = "";
@@ -621,6 +632,7 @@ async function start() {
     pollTimer = setTimeout(poll, 1000);
 }
 async function sendMessage() {
+    if (voice.isRecording) return;
     saveDraft();
     const nodeId = selectedNode, store = drafts, initialKey = store.active;
     const draft = store.get(initialKey), message = draft.message.trim(), project = projectFor(initialKey);
@@ -644,7 +656,7 @@ async function sendMessage() {
             if (nodeId === selectedNode) {
                 snapshotRequest++;
                 if (!snapshot.conversations.some((item: Value) => item.id === created.id)) snapshot.conversations.push(created);
-                if (store.active === key) { selectionRevision++; conversation = created; renderNavigation(); renderHeader(); }
+                if (store.active === key) { selectionRevision++; conversation = created; voice.observe(operationKey(key), created.messages || []); renderNavigation(); renderHeader(); }
             }
         }
         const payload = { conversation_id: key, message, ...(wireOverrides ? { prompt_overrides: wireOverrides } : {}), ...(attachments.length ? { attachments } : {}) };
@@ -775,7 +787,7 @@ $<HTMLTextAreaElement>("message-input").onkeydown = event => {
         sendMessage();
     }
 };
-$("new-chat").onclick = () => { saveDraft(); const key = drafts.newChat(); selectChat(key, false).catch(showError); $<HTMLTextAreaElement>("message-input").focus(); };
+$("new-chat").onclick = () => { voice.cancelAll(); saveDraft(); const key = drafts.newChat(); selectChat(key, false).catch(showError); $<HTMLTextAreaElement>("message-input").focus(); };
 $("chat-search").oninput = renderNavigation;
 $("project-chip").onclick = () => $("project-popover").hidden ? openProjectPicker() : closeProjectPicker();
 $("close-project-popover").onclick = closeProjectPicker;
@@ -892,6 +904,7 @@ $("unlock-form").onsubmit = async (event) => {
     }
 };
 $("lock-workspace").onclick = async () => {
+    voice.cancelAll();
     try {
         saveDraft();
         if (window.relayDesktop) localStorage.setItem(nativeSessionLockKey, "1");
@@ -971,6 +984,7 @@ function renderNodes() {
 async function switchNode(nodeId: string) {
     if (nodeId === selectedNode) return;
     if (!nodes.some(item => item.id === nodeId)) throw new Error("That execution node is not connected here.");
+    voice.cancelAll();
     saveDraft();
     projectTarget = null;
     snapshotRequest++; conversationRequest++; selectionRevision++; filesRequest++;
@@ -1205,6 +1219,7 @@ async function initialise() {
     }
 }
 window.addEventListener("pagehide", () => {
+    voice.cancelAll();
     saveDraft();
     stopped = true;
     if (desktopMonitorTimer) clearTimeout(desktopMonitorTimer);

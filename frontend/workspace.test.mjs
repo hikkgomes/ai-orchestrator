@@ -1318,3 +1318,188 @@ test('native notifications monitor other execution nodes while this chat stays s
         assert.ok(f.httpCalls.filter(item => item.path === '/api/nodes/server/tools/harness_open_workspace').length >= 2);
     } finally { f.close(); }
 });
+
+function voiceBridge(window, commands) {
+    window.relayDesktop = {
+        voice: async options => { commands.push(structuredClone(options)); return { ok: true }; },
+        notify() {}, setBadge() {}, requestNotifications() {}, openExternal() {}
+    };
+}
+function voiceEvent(f, id, type, extra = {}) {
+    f.window.dispatchEvent(new f.window.CustomEvent('relay-voice', { detail: { id, type, ...extra } }));
+}
+test('native dictation preserves the draft, waits for review, and rejects late events after changing chat', async () => {
+    const state = initial(), commands = [];
+    state.conversations = [chat('c1', 'p1', 'Voice draft'), chat('c2', 'p2', 'Other chat')];
+    const f = await fixture({ state, setup: window => voiceBridge(window, commands) });
+    try {
+        await select(f, 'Voice draft');
+        type(f, 'message-input', 'Please check the existing draft.');
+        const input = f.document.querySelector('#message-input');
+        input.setSelectionRange(input.value.length, input.value.length);
+        const mic = f.document.querySelector('#voice-mic');
+        assert.equal(mic.hidden, false);
+        mic.click();
+        const first = commands.find(item => item.command === 'startDictation');
+        assert.ok(first);
+        assert.equal(input.readOnly, true);
+        assert.equal(f.document.querySelector('#send-message').disabled, true);
+        voiceEvent(f, first.id, 'dictation-ready');
+        voiceEvent(f, first.id, 'dictation-result', { text: 'Also inspect the' });
+        voiceEvent(f, first.id, 'dictation-result', { text: 'Also inspect the tests.' });
+        assert.equal(input.value, 'Please check the existing draft. Also inspect the tests.');
+        submit(f, 'message-form');
+        assert.equal(f.calls.some(item => item.name === 'harness_send_message'), false);
+        mic.click();
+        assert.ok(commands.some(item => item.command === 'stopDictation' && item.id === first.id));
+        voiceEvent(f, first.id, 'dictation-ended');
+        assert.equal(input.readOnly, false);
+        assert.equal(f.document.querySelector('#send-message').disabled, false);
+        input.setSelectionRange(input.value.length, input.value.length);
+        mic.click();
+        const second = commands.filter(item => item.command === 'startDictation').at(-1);
+        voiceEvent(f, second.id, 'dictation-result', { text: 'Keep this.' });
+        await select(f, 'Other chat');
+        assert.ok(commands.some(item => item.command === 'cancelDictation' && item.id === second.id));
+        voiceEvent(f, second.id, 'dictation-result', { text: 'Do not insert this.' });
+        assert.equal(input.value, '');
+        await select(f, 'Voice draft');
+        assert.equal(input.value, 'Please check the existing draft. Also inspect the tests. Keep this.');
+        assert.equal(input.readOnly, false);
+    } finally { f.close(); }
+});
+
+test('native read-aloud uses visible reply prose, skips code and can be stopped', async () => {
+    const state = initial(), commands = [];
+    const c = chat('c1', 'p1', 'Reply with code');
+    const content = '# Résumé\n\n**Check** the [result](https://example.com).\n\n' + '~~~python\nsecret_fixture = 123\n~~~\n\nThen proceed.';
+    c.messages = [{ id: 1, role: 'assistant', content, status: 'completed', created_at: '2026-12-04T10:01:00Z' }];
+    state.conversations = [c];
+    const f = await fixture({ state, setup: window => voiceBridge(window, commands) });
+    try {
+        await select(f, 'Reply with code');
+        await until(() => f.document.querySelector('.voice-read'));
+        const button = f.document.querySelector('.voice-read');
+        button.click();
+        const spoken = commands.find(item => item.command === 'speak');
+        assert.equal(spoken.text, 'Résumé Check the result. Code block omitted. Then proceed.');
+        assert.equal(button.getAttribute('aria-pressed'), 'true');
+        assert.equal(c.messages[0].content, content);
+        button.click();
+        assert.ok(commands.some(item => item.command === 'stopSpeech' && item.id === spoken.id));
+        assert.equal(button.getAttribute('aria-pressed'), 'false');
+        button.click();
+        const next = commands.filter(item => item.command === 'speak').at(-1);
+        voiceEvent(f, spoken.id, 'speech-ended');
+        assert.equal(button.getAttribute('aria-pressed'), 'true');
+        voiceEvent(f, next.id, 'speech-ended');
+        assert.equal(button.getAttribute('aria-pressed'), 'false');
+    } finally { f.close(); }
+});
+
+test('automatic read-aloud speaks only a new completed assistant reply, not historical messages or chat navigation', async () => {
+    const state = initial(), commands = [];
+    const c = chat('c1', 'p1', 'Active conversation'), other = chat('c2', 'p2', 'Other conversation');
+    c.messages = [{ id: 1, role: 'assistant', content: 'Old reply.', status: 'completed', created_at: '2026-12-04T10:01:00Z' }];
+    other.messages = [{ id: 5, role: 'assistant', content: 'Another old reply.', status: 'completed', created_at: '2026-12-04T10:01:00Z' }];
+    state.conversations = [c, other];
+    const f = await fixture({ state, setup: window => voiceBridge(window, commands), handler: (name, args) => {
+        if (name === 'harness_send_message') {
+            c.messages.push({ id: 2, role: 'user', content: args.message, status: 'completed', created_at: '2026-12-04T10:02:00Z' });
+            c.messages.push({ id: 3, role: 'assistant', content: 'A new reply.', status: 'completed', created_at: '2026-12-04T10:03:00Z' });
+            return { status: 'queued' };
+        }
+    } });
+    try {
+        await select(f, 'Active conversation');
+        await until(() => f.document.querySelector('.voice-read'));
+        f.document.querySelector('#voice-auto').click();
+        const enabled = commands.find(item => item.command === 'speak');
+        assert.equal(enabled.text, 'Spoken replies enabled.');
+        voiceEvent(f, enabled.id, 'speech-ended');
+        type(f, 'message-input', 'Please reply.');
+        submit(f, 'message-form');
+        await until(() => commands.some(item => item.command === 'speak' && item.text === 'A new reply.'));
+        const spoken = commands.filter(item => item.command === 'speak').at(-1);
+        voiceEvent(f, spoken.id, 'speech-ended');
+        await select(f, 'Other conversation');
+        await until(() => f.document.querySelector('.message-content')?.textContent.includes('Another old reply.'));
+        await select(f, 'Active conversation');
+        await until(() => f.document.querySelectorAll('.message-content').length === 3);
+        assert.deepEqual(commands.filter(item => item.command === 'speak').map(item => item.text), ['Spoken replies enabled.', 'A new reply.']);
+        f.document.querySelector('#voice-auto').click();
+        assert.equal(JSON.parse(f.window.localStorage.getItem('relay-voice-settings')).autoRead, false);
+    } finally { f.close(); }
+});
+
+test('browser voice recognition uses the selected language and keeps a reviewable transcription', async () => {
+    let recognizer;
+    const f = await fixture({ url: 'https://relay.example/', setup: window => {
+        window.webkitSpeechRecognition = class {
+            constructor() { recognizer = this; }
+            start() { this.onstart?.(); }
+            stop() { this.onend?.(); }
+            abort() { this.aborted = true; }
+        };
+    } });
+    try {
+        choose(f, 'voice-language', 'pt-BR');
+        f.document.querySelector('#voice-mic').click();
+        assert.equal(recognizer.lang, 'pt-BR');
+        assert.equal(recognizer.interimResults, true);
+        recognizer.onresult({ results: [[{ transcript: 'Olá' }], [{ transcript: ' mundo.' }]] });
+        assert.equal(f.document.querySelector('#message-input').value, 'Olá mundo.');
+        f.document.querySelector('#voice-mic').click();
+        assert.equal(f.document.querySelector('#message-input').readOnly, false);
+        assert.equal(f.calls.some(item => item.name === 'harness_send_message'), false);
+        f.document.querySelector('#voice-mic').click();
+        recognizer.onerror({ error: 'not-allowed' });
+        assert.equal(recognizer.aborted, true);
+        assert.equal(f.document.querySelector('#message-input').readOnly, false);
+        assert.match(f.document.querySelector('#voice-status').textContent, /denied/);
+        assert.equal(f.document.querySelector('#message-input').value, 'Olá mundo.');
+    } finally { f.close(); }
+});
+
+test('browser read-aloud chooses a local voice and plays long text in bounded chunks', async () => {
+    const state = initial(), utterances = [];
+    const c = chat('c1', 'p1', 'Long reply');
+    c.messages = [{ id: 1, role: 'assistant', content: 'A complete sentence for reading aloud. '.repeat(30), status: 'completed', created_at: '2026-12-04T10:01:00Z' }];
+    state.conversations = [c];
+    const f = await fixture({ state, setup: window => {
+        window.SpeechSynthesisUtterance = class { constructor(text) { this.text = text; } };
+        window.speechSynthesis = {
+            getVoices: () => [{ lang: 'en-GB', localService: false, default: true }, { lang: 'en-GB', localService: true, name: 'Local' }],
+            speak: utterance => { utterances.push(utterance); },
+            cancel() {}
+        };
+    } });
+    try {
+        choose(f, 'voice-language', 'en-GB');
+        await select(f, 'Long reply');
+        await until(() => f.document.querySelector('.voice-read'));
+        f.document.querySelector('.voice-read').click();
+        let count = 0;
+        while (count < utterances.length && count < 30) {
+            assert.ok(utterances[count].text.length <= 200);
+            assert.equal(utterances[count].voice.name, 'Local');
+            utterances[count++].onend();
+        }
+        assert.ok(count > 1);
+        assert.equal(utterances.map(item => item.text).join(' '), c.messages[0].content.trim());
+        assert.equal(f.document.querySelector('.voice-read').getAttribute('aria-pressed'), 'false');
+    } finally { f.close(); }
+});
+
+test('unavailable browser speech and embedded hosts do not advertise unsupported controls', async () => {
+    const f = await fixture();
+    try {
+        assert.equal(f.document.querySelector('#voice-auto').hidden, true);
+        assert.equal(f.document.querySelector('#voice-mic').hidden, true);
+    } finally { f.close(); }
+    const embedded = await fixture({ embedded: true, setup: window => voiceBridge(window, []) });
+    try {
+        assert.equal(embedded.document.querySelector('#voice-auto').hidden, true);
+        assert.equal(embedded.document.querySelector('#voice-mic').hidden, true);
+    } finally { embedded.close(); }
+});

@@ -46,6 +46,7 @@ def install_app(destination: Path, data_dir: Path, *, config_path: Path | None =
             "CFBundleShortVersionString": version, "CFBundleIconFile": "Relay", "LSMinimumSystemVersion": "13.0",
             "NSHighResolutionCapable": True, "NSPrincipalClass": "NSApplication",
             "NSMicrophoneUsageDescription": "Relay uses the microphone only when you start voice input.",
+            "NSSpeechRecognitionUsageDescription": "Relay transcribes your speech into an editable message using macOS speech recognition. If on-device recognition is unavailable, Apple's speech service may process the audio.",
             "NSCameraUsageDescription": "Relay uses the camera only when you choose to attach a camera image.",
             "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},
         }
@@ -57,7 +58,7 @@ def install_app(destination: Path, data_dir: Path, *, config_path: Path | None =
         try:
             target = platform.machine() + "-apple-macosx13.0"
             subprocess.run(["/usr/bin/xcrun", "swiftc", "-swift-version", "5", "-target", target, "-O", "-framework", "AppKit",
-                            "-framework", "WebKit", "-framework", "UserNotifications", str(source), "-o", str(executable)],
+                            "-framework", "WebKit", "-framework", "UserNotifications", "-framework", "AVFoundation", "-framework", "Speech", str(source), "-o", str(executable)],
                            capture_output=True, text=True, check=True, timeout=180)
             iconset = Path(temp) / "Relay.iconset"
             iconset.mkdir()

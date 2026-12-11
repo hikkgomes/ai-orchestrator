@@ -3,6 +3,9 @@
 <body>
   <svg class="svg-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg"><defs>
     <symbol id="relay-mark" viewBox="0 0 256 256"><!-- BUNDLED_RELAY_MARK --></symbol>
+    <symbol id="icon-mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6"/></symbol>
+    <symbol id="icon-speaker" viewBox="0 0 24 24"><path d="M3 9v6h4l5 4V5L7 9ZM16 9a4 4 0 0 1 0 6M18 5a9 9 0 0 1 0 14"/></symbol>
+    <symbol id="icon-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/></symbol>
     <symbol id="icon-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
     <symbol id="icon-arrow" viewBox="0 0 24 24"><path d="m6 12 6-6 6 6M12 6v13"/></symbol>
     <symbol id="icon-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
@@ -60,9 +63,14 @@
           <form id="message-form" class="composer">
             <div class="composer-topline"><span class="provider-identity"><svg class="icon" aria-hidden="true"><use href="#icon-spark"/></svg><strong id="composer-provider">Gemini</strong><span id="composer-provider-detail">Google</span></span><span id="draft-status" class="saved-label"></span></div>
             <div id="attachment-previews" class="attachment-previews" hidden></div><p id="attachment-status" class="small-note" role="status" hidden></p><label class="sr-only" for="message-input">Message Gemini</label><textarea id="message-input" rows="2" placeholder="Message Gemini…"></textarea>
+            <p id="voice-status" class="voice-status" role="status" hidden></p>
             <div class="composer-footer">
               <div class="composer-tools"><input id="attachment-input" type="file" multiple hidden><button id="attach-file" class="icon-button" type="button" title="Attach files" aria-label="Attach files"><svg class="icon"><use href="#icon-attachment"/></svg></button><button id="project-chip" class="composer-chip" type="button" aria-haspopup="dialog" aria-expanded="false"><svg class="icon"><use href="#icon-folder"/></svg><span id="project-chip-label">Add project</span></button><button id="routing-chip" class="composer-chip" type="button" title="Settings for this chat"><svg class="icon"><use href="#icon-sliders"/></svg><span id="routing-chip-label">Auto</span></button><button id="prompt-chip" class="composer-chip prompt-chip" type="button" title="Override settings for the next message"><span id="prompt-chip-label">This message</span></button></div>
-              <button id="send-message" class="primary send-button" type="submit" aria-label="Send message"><svg class="icon"><use href="#icon-arrow"/></svg></button>
+              <div class="composer-voice-actions">
+                <button id="voice-auto" class="icon-button voice-auto" type="button" aria-label="Read new replies aloud" aria-pressed="false" title="Read new replies aloud" hidden><svg class="icon"><use href="#icon-speaker"/></svg></button>
+                <button id="voice-mic" class="icon-button voice-mic" type="button" aria-label="Dictate message" aria-pressed="false" title="Dictate message" hidden><svg class="icon"><use href="#icon-mic"/></svg></button>
+                <button id="send-message" class="primary send-button" type="submit" aria-label="Send message"><svg class="icon"><use href="#icon-arrow"/></svg></button>
+              </div>
             </div>
           </form>
           <section id="project-popover" class="project-popover" role="dialog" aria-label="Choose a project" hidden>
@@ -128,6 +136,15 @@
     <div class="dialog-heading"><h2>Settings</h2><button type="button" class="icon-button" data-close="app-settings-dialog" aria-label="Close settings"><svg class="icon"><use href="#icon-close"/></svg></button></div>
     <section class="settings-section"><div class="section-heading"><h3 id="settings-node-name">This Mac</h3><span class="eyebrow">CONNECTIONS</span></div><p id="settings-node-url" class="small-note"></p><div id="provider-connections"></div><p class="small-note">Relay uses the signed-in clients on this node. Model and routing choices belong to each chat.</p></section>
     <section id="device-settings" class="settings-section"><h3>Paired devices</h3><div id="devices-list"></div><p id="pair-device-note" class="small-note"></p><button id="pair-device" class="secondary" type="button">Connect another device</button><p id="device-status" class="small-note" role="status"></p></section>
+    <section id="voice-settings" class="settings-section" hidden>
+      <h3>Voice on this device</h3>
+      <label for="voice-language">Speech language</label>
+      <select id="voice-language">
+        <option value="">Device language</option><option value="en-GB">English (UK)</option><option value="en-US">English (US)</option><option value="es-ES">Español (España)</option><option value="pt-BR">Português (Brasil)</option><option value="pt-PT">Português (Portugal)</option><option value="it-IT">Italiano</option><option value="fr-FR">Français</option><option value="de-DE">Deutsch</option><option value="ar-SA">العربية</option>
+      </select>
+      <p class="small-note">Use the microphone beside Send to dictate. Turn on the speaker beside it to hear new replies. Individual replies also have a read-aloud button. Review dictated text before sending.</p>
+      <p id="voice-privacy" class="small-note"></p>
+    </section>
     <section id="notification-settings" class="settings-section"><h3>Notifications on this device</h3><p id="notification-status" class="small-note" role="status"></p><div class="inline-actions"><button id="enable-notifications" class="secondary" type="button">Enable notifications</button><button id="disable-notifications" class="quiet" type="button" hidden>Disable notifications</button><button id="test-notifications" class="quiet" type="button" hidden>Send test</button></div></section>
     <p id="embedded-settings-note" class="small-note" hidden>Open the Relay app to pair mobile devices and manage notifications.</p><p id="settings-error" class="error-text" role="alert"></p>
     <section class="advanced-settings"><button id="other-work-button" class="settings-link" type="button" hidden><span><strong>Background work</strong><small>Work started outside your chats.</small></span><svg class="icon"><use href="#icon-chevron"/></svg></button></section>

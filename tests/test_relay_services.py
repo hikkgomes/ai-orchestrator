@@ -175,6 +175,10 @@ def test_app_bundle_contains_configuration_not_credentials(account, tmp_path, mo
     info = plistlib.loads((destination / "Contents/Info.plist").read_bytes())
     config = plistlib.loads((destination / "Contents/Resources/RelayConfig.plist").read_bytes())
     assert info["CFBundleIdentifier"] == BUNDLE_ID
+    assert info["NSMicrophoneUsageDescription"]
+    assert info["NSSpeechRecognitionUsageDescription"]
+    compiler = next(command for command in calls if "swiftc" in command)
+    assert "AVFoundation" in compiler and "Speech" in compiler
     assert set(config) == {"python", "dataDirectory", "configPath"}
     assert config["dataDirectory"] == str(tmp_path / "data")
     renders = [command for command in calls if command[0] == "/usr/bin/sips"]
