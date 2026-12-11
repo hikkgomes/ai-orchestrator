@@ -260,3 +260,19 @@ def test_separate_projects_run_concurrently_and_queued_cancel_is_immediate(tmp_p
             runner.release.set()
             await controller.close()
     asyncio.run(scenario())
+
+
+def test_explicit_routing_guidance_has_no_redundant_entry_or_text_caps(tmp_path):
+    async def scenario():
+        controller, _ = await setup(tmp_path, Runner())
+        try:
+            original = controller.routing_knowledge()
+            entries = [{"id": f"entry-{i}", "provider": "claude", "kind": "prompt_style", "role": "implementer",
+                        "text": ("Project-neutral routing guidance. " * 150).strip(), "source": "Owner",
+                        "date": "2026-12-03", "evidence": [f"source-{n}" for n in range(13)]}
+                       for i in range(65)]
+            controller.update_routing({"entries": entries}, original["revision"])
+            assert controller.routing_knowledge()["entries"] == entries
+        finally:
+            await controller.close()
+    asyncio.run(scenario())

@@ -126,8 +126,8 @@ def validate_settings(value: dict | None, config: dict, base: dict | None = None
             if not isinstance(profile, dict):
                 raise ConfigError("Provider selections must be objects.")
             result["providers"][provider] = copy.deepcopy(profile)
-    if not isinstance(result["instructions"], str) or len(result["instructions"]) > 16000 or "\0" in result["instructions"]:
-        raise ConfigError("Chat instructions must be text of at most 16,000 characters.")
+    if not isinstance(result["instructions"], str) or "\0" in result["instructions"]:
+        raise ConfigError("Chat instructions must be text without NUL characters.")
     result["instructions"] = result["instructions"].strip()
     routing = result["routing"]
     if not isinstance(routing["mode"], str) or routing["mode"] not in {"auto", "manual"}:

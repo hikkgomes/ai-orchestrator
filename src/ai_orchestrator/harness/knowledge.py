@@ -33,8 +33,8 @@ def validate_editable(value: dict) -> dict:
     if not isinstance(author, str) or author not in PROVIDERS or not isinstance(reviewers, list) or not reviewers or not all(isinstance(item, str) and item in PROVIDERS and item != author for item in reviewers):
         raise KnowledgeError("Choose a known preferred implementer and at least one different preferred reviewer.")
     entries = value.get("entries")
-    if not isinstance(entries, list) or len(entries) > 64:
-        raise KnowledgeError("Knowledge entries must be a list of at most 64 items.")
+    if not isinstance(entries, list):
+        raise KnowledgeError("Knowledge entries must be a list.")
     normalised, ids = [], set()
     for entry in entries:
         if not isinstance(entry, dict) or set(entry) - {"id", "provider", "kind", "role", "text", "source", "date", "evidence"}:
@@ -47,9 +47,9 @@ def validate_editable(value: dict) -> dict:
             raise KnowledgeError("Knowledge entry IDs must be unique short identifiers.")
         if not all(isinstance(item.get(key), str) and item[key] in choices for key, choices in (("provider", PROVIDERS), ("kind", KINDS), ("role", ROLES))):
             raise KnowledgeError("Unknown knowledge provider, kind or role.")
-        for field, limit in (("text", 3000), ("source", 1000)):
-            if not isinstance(item.get(field), str) or not item[field].strip() or len(item[field]) > limit:
-                raise KnowledgeError(f"Knowledge {field} must be a non-empty string of at most {limit} characters.")
+        for field in ("text", "source"):
+            if not isinstance(item.get(field), str) or not item[field].strip():
+                raise KnowledgeError(f"Knowledge {field} must be non-empty text.")
             item[field] = item[field].strip()
         try:
             if not isinstance(item["date"], str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", item["date"]):
@@ -57,13 +57,11 @@ def validate_editable(value: dict) -> dict:
             dt.date.fromisoformat(item["date"])
         except (ValueError, TypeError):
             raise KnowledgeError("Knowledge dates must use YYYY-MM-DD.") from None
-        if not isinstance(item["evidence"], list) or len(item["evidence"]) > 12 or not all(isinstance(ref, str) and 0 < len(ref) <= 1500 for ref in item["evidence"]):
-            raise KnowledgeError("Evidence must be a list of at most 12 source references, URLs or receipt references.")
+        if not isinstance(item["evidence"], list) or not all(isinstance(ref, str) and bool(ref.strip()) for ref in item["evidence"]):
+            raise KnowledgeError("Evidence must be a list of non-empty source references, URLs or receipt references.")
         normalised.append(item)
         ids.add(item["id"])
     result = {"preferences": {"implementer": author, "reviewers": list(dict.fromkeys(reviewers))}, "entries": normalised}
-    if len(encode(result)) > 100_000:
-        raise KnowledgeError("Routing guidance exceeds its 100,000-character limit.")
     return result
 
 

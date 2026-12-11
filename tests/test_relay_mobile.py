@@ -271,7 +271,7 @@ def test_empty_message_requires_a_valid_uploaded_attachment(mobile, message, opt
 
 
 @pytest.mark.asyncio
-async def test_bridge_advertises_attachment_only_messages_and_keeps_goal_limits(mobile, tmp_path):
+async def test_bridge_advertises_attachment_only_messages_without_redundant_text_caps(mobile, tmp_path):
     app, _, _, _, _ = mobile
 
     class Daemon:
@@ -287,10 +287,10 @@ async def test_bridge_advertises_attachment_only_messages_and_keeps_goal_limits(
     schemas = {tool.name: tool.inputSchema for tool in response.root.tools}
     message = schemas["harness_send_message"]["properties"]["message"]
     assert message["type"] == "string" and message.get("minLength", 0) == 0
-    assert message["maxLength"] == 65536
+    assert "maxLength" not in message
     assert "message" in schemas["harness_send_message"]["required"]
     goal = schemas["harness_start_task"]["properties"]["goal"]
-    assert goal["minLength"] == 1 and goal["maxLength"] == 65536
+    assert goal["minLength"] == 1 and "maxLength" not in goal
 
 
 def test_projectless_chat_and_late_project_attachment_reach_runtime(mobile):

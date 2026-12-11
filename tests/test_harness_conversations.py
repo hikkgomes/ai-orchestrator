@@ -515,3 +515,24 @@ def test_permission_failure_exposes_denied_operations_and_retries_original_messa
         finally:
             await controller.close()
     asyncio.run(scenario())
+
+
+def test_long_session_instructions_and_message_are_saved_without_truncation(tmp_path):
+    async def scenario():
+        runner = Runner()
+        controller, project = await setup(tmp_path, runner)
+        try:
+            guidance = "Specific project requirement. " * 3000 + "End of guidance."
+            request = "Detailed implementation instruction. " * 3000 + "End of request."
+            chat = controller.create_conversation(project["id"])
+            controller.update_conversation_settings(chat["id"], {"instructions": guidance}, 1)
+            assert controller.conversation_settings(chat["id"])["settings"]["instructions"] == guidance
+            await controller.send_message(chat["id"], request, "long-message")
+            await controller.wait_idle()
+            messages = controller.conversation(chat["id"])["messages"]
+            assert messages[0]["content"] == request
+            assert messages[0]["status"] == "completed"
+            assert any(guidance in call.prompt and request in call.prompt for _, call in runner.calls)
+        finally:
+            await controller.close()
+    asyncio.run(scenario())

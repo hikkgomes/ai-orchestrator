@@ -42,7 +42,7 @@ MAX_BODY = 1024 * 1024
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 Identifier = Annotated[str, Field(min_length=1, max_length=256)]
-Message = Annotated[str, Field(min_length=1, max_length=65536)]
+Message = Annotated[str, Field(min_length=1)]
 RequestId = Annotated[str, Field(min_length=1, max_length=128)]
 TokenVerifier = Callable[[str], Awaitable[bool]]
 
@@ -354,7 +354,7 @@ def build_app(
 
     @tool(writes=True)
     async def harness_send_message(
-        conversation_id: Identifier, message: Annotated[str, Field(max_length=65536)], request_id: RequestId,
+        conversation_id: Identifier, message: str, request_id: RequestId,
         prompt_overrides: dict[str, Any] | None = None,
         attachments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
