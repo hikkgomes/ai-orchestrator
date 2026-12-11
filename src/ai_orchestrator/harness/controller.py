@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import copy
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -22,6 +23,7 @@ from .activity import activity_event, record_activity
 from .config import ConfigError, authorised_check, discover_checks, instructions, load_config, validate_check
 from .chat_settings import conversation_options, effective_config, human_title, model_options, unit_profiles, validate_settings
 from .knowledge import Knowledge
+from .providers import brief_planner
 from .model_catalogue import ModelCatalogue
 from .routing import select_route
 from .store import Store, encode, identifier, now
@@ -40,7 +42,7 @@ IMPLEMENTATION_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "properties": {
         "status": {"type": "string", "enum": ["complete", "discuss", "blocked"]},
-        "summary": {"type": "string", "description": "Your complete original reply, including reasoning, questions or disagreement that the next participant needs. This field is forwarded verbatim, not shortened."}, "issues": {"type": "array", "items": {"type": "string"}},
+        "summary": {"type": "string", "description": "Your complete original reply, including reasoning, questions or disagreement that the next participant needs. This field is forwarded verbatim, not shortened."}, "issues": {"type": "array", "items": {"type": "string"}, "description": "Unresolved requirements or defects. Empty only when all assigned work is complete. Put optional suggestions in summary."},
     }, "required": ["status", "summary", "issues"],
 }
 REVIEW_SCHEMA = {
@@ -55,7 +57,7 @@ REVIEW_SCHEMA = {
 }
 PLAN_SCHEMA = {
     "type": "object", "additionalProperties": False,
-    "properties": {"status": {"type": "string", "enum": ["ready", "discuss", "blocked"]}, "message": {"type": "string", "description": "The complete plan or reply, preserved verbatim."}},
+    "properties": {"status": {"type": "string", "enum": ["ready", "discuss", "blocked"], "description": "Ready only when the plan has sufficient evidence. Discuss requests a specific missing fact or resolution from Neon; do not guess."}, "message": {"type": "string", "description": "The complete plan or reply, preserved verbatim."}},
     "required": ["status", "message"],
 }
 DISCUSSION_SCHEMA = {
@@ -69,7 +71,7 @@ DISCUSSION_SCHEMA = {
         "implementer": {"type": ["string", "null"], "enum": ["agy", "codex", "claude", None]},
         "planner": {"type": ["string", "null"], "enum": ["agy", "codex", "claude", None]},
         "reviewers": {"type": "array", "items": {"type": "string", "enum": ["agy", "codex", "claude"]}},
-        "models": {"type": "array", "items": {"type": "object", "additionalProperties": False, "properties": {"provider": {"type": "string", "enum": ["agy", "codex", "claude"]}, "model": {"type": "string"}, "effort": {"type": "string"}}, "required": ["provider", "model", "effort"]}},
+        "models": {"type": "array", "items": {"type": "object", "additionalProperties": False, "properties": {"provider": {"type": "string", "enum": ["agy", "codex", "claude"]}, "model": {"type": "string"}, "effort": {"type": "string"}, "role": {"type": "string", "enum": ["planner", "implementer", "reviewer"]}}, "required": ["provider", "model", "effort"]}},
     },
     "required": ["message", "action", "implementer", "planner", "reviewers", "models"],
 }
@@ -85,9 +87,9 @@ UNIT_SCHEMA = {
         "allow_subagents": {"type": "boolean", "description": "Permit native implementation subagents when this task benefits from them."},
         "reviewers": {"type": "array", "items": {"type": "string", "enum": ["agy", "codex", "claude"]}},
         "routing_reason": {"type": "string", "description": "Brief task-specific reason for the selected providers, models and reasoning levels."},
-        "models": {"type": "array", "description": "Exact model and reasoning selection for each selected planner, implementer and reviewer. Use the discovered catalogue and honour this chat's explicit model pins.", "items": {
+        "models": {"type": "array", "description": "Exact model and reasoning selection for each selected role. Include role to use different models from the same provider (e.g. Astra plans, Sol reviews); omit role for a shared provider choice. Honour explicit chat pins.", "items": {
             "type": "object", "additionalProperties": False,
-            "properties": {"provider": {"type": "string", "enum": ["agy", "codex", "claude"]}, "model": {"type": "string"}, "effort": {"type": "string"}},
+            "properties": {"provider": {"type": "string", "enum": ["agy", "codex", "claude"]}, "model": {"type": "string"}, "effort": {"type": "string"}, "role": {"type": "string", "enum": ["planner", "implementer", "reviewer"]}},
             "required": ["provider", "model", "effort"],
         }},
         "checks": {"type": "array", "items": {
@@ -809,7 +811,7 @@ class Controller:
             if chat_route.get("mode") == "manual":
                 value = {**value, "implementer": chat_route["implementer"], "reviewers": chat_route["reviewers"], "routing_reason": "Used this conversation's manual author and independent reviewer choices, with any additional owner-required review."}
             route = select_route(value, config, knowledge)
-            route["provider_profiles"] = unit_profiles(value, config, list(dict.fromkeys(filter(None, [route["planner"], route["implementer"], *route["required_reviewers"]]))))
+            route.update(self._route_profiles(value, config, route))
             results.append({"title": title.strip(), "instructions": detail, "complexity": complexity, "files": files, "checks": checks, "worker_checks": worker_checks, **route, "mandated_reviewers": list(value.get("required_reviewers", [])), "review_generation": identifier() if route["independent_review"] else 0, "status": "pending", "attempts": 0, "attempt_limit": None, "feedback": ""})
         return results
 
@@ -956,6 +958,7 @@ class Controller:
                     unit["feedback"] = "\n".join(filter(None, [unit.get("feedback", ""), "The candidate changed while blocked; inspect and complete the current work before fresh checks and review."]))
             unit["attempt_limit"] = None
             unit.pop("quota_failures", None)
+            unit.pop("exhausted_providers", None)
             self.store.update_task(task_id, units=units)
         handle = self._retry_handles.pop(task_id, None)
         if handle:
@@ -1065,7 +1068,7 @@ class Controller:
         if conflicts:
             unit = task["units"][-1]
             provider = unit.get("implementer", task["config"]["roles"]["implementer"])
-            worker_config = self._worker_config(task["config"], unit, provider)
+            worker_config = self._worker_config(task["config"], unit, provider, "implementer")
             reply = await self._invoke(provider, worker_config, ProviderRequest(
                 prompt="Resolve this Git merge conflict in the isolated checkout. Preserve both the independent source changes and the requested task outcome. "
                        "Use the actual base, current source and completed task to resolve conflicts. Do not commit or change the source checkout. "
@@ -1078,7 +1081,7 @@ class Controller:
                 session_key="integration-implementation:" + provider)
             self.store.receipt(task["id"], len(task["units"]) - 1, "integration-implementation", reply.data["status"],
                                provider=provider, details={"reply": _reply(reply), "worktree": str(root)})
-            if reply.data["status"] != "complete" or git(root, "rev-parse", "HEAD").decode().strip() != baseline:
+            if reply.data["status"] != "complete" or reply.data["issues"] or git(root, "rev-parse", "HEAD").decode().strip() != baseline:
                 raise ControllerError("The merge conflict needs resolution; source and both versions are preserved in the task and reconciliation worktrees. " + _reply(reply))
             # Git checks the entire actual candidate for unresolved conflict markers.
             try:
@@ -1105,7 +1108,7 @@ class Controller:
             if outcome["exit_code"]:
                 raise ControllerError("The reconciled changes failed validation. The source and reconciliation worktree are preserved: " + encode(outcome)[:2000])
         for reviewer, unit in reviewers.items():
-            config = self._worker_config(task["config"], unit, reviewer)
+            config = self._worker_config(task["config"], unit, reviewer, "reviewer")
             reply = await self._invoke(reviewer, config, ProviderRequest(
                 prompt="Review this reconciliation of the completed task with independent source changes. "
                        "Preserve the original source edits and the requested outcome. Inspect every changed file.\n\n"
@@ -1129,8 +1132,27 @@ class Controller:
         return revision
 
     @staticmethod
-    def _worker_config(config: dict, unit: dict, provider: str) -> dict:
-        profile = unit.get("provider_profiles", {}).get(provider)
+    def _route_profiles(value: dict, config: dict, route: dict) -> dict:
+        roles = {"planner": [route["planner"]] if route["planner"] else [],
+                 "implementer": [route["implementer"]], "reviewer": route["required_reviewers"]}
+        providers = list(dict.fromkeys(provider for group in roles.values() for provider in group))
+        shared = unit_profiles(value, config, providers)
+        selected = {}
+        for role, group in roles.items():
+            for provider, profile in unit_profiles(value, config, group, role).items():
+                if profile != shared[provider]:
+                    selected[f"{role}:{provider}"] = profile
+        return {"provider_profiles": shared, "role_profiles": selected}
+
+    @staticmethod
+    def _worker_profile(config: dict, unit: dict, provider: str, role: str) -> dict:
+        return (unit.get("role_profiles", {}).get(f"{role}:{provider}")
+                or unit.get("provider_profiles", {}).get(provider)
+                or config["providers"].get(provider, {}))
+
+    @staticmethod
+    def _worker_config(config: dict, unit: dict, provider: str, role: str) -> dict:
+        profile = Controller._worker_profile(config, unit, provider, role)
         if not profile:
             return config
         selected = copy.deepcopy(config)
@@ -1139,11 +1161,16 @@ class Controller:
 
     @staticmethod
     def _worker_session_key(config: dict, unit: dict, role: str, provider: str) -> str:
+        profile = Controller._worker_profile(config, unit, provider, role)
+        if brief_planner(provider, profile.get("model", ""), role):
+            # A brief-only session must never resume an old repository-enabled
+            # reviewer session. Keep follow-ups in this unit's own consultation.
+            digest = hashlib.sha256(encode([unit["title"], unit["instructions"]]).encode()).hexdigest()[:16]
+            return f"planner:{provider}:brief:{digest}:" + encode([profile["model"], profile["effort"]])
         if role == "planner":
             role = "reviewer"
         elif role == "reviewer" and unit.get("independent_review"):
             role = "independent_reviewer:" + str(unit.get("review_generation", 0))
-        profile = unit.get("provider_profiles", {}).get(provider)
         original = config["providers"][provider]
         if not profile or all(profile[key] == original[key] for key in ("model", "effort")):
             # This also preserves the exact keys on tasks saved before model
@@ -1201,10 +1228,25 @@ class Controller:
         return self.store.one("SELECT * FROM approvals WHERE id=?", (approval_id,))
 
     async def _invoke(self, provider: str, config: dict, request, cancel: asyncio.Event, *, task_id: str | None = None, conversation_id: str | None = None, session_key: str | None = None):
-        from .providers import ProviderMetadataError, ProviderSpec, invoke
+        from .providers import ProviderBlocked, ProviderMetadataError, ProviderSpec, invoke
         spec = ProviderSpec(provider=provider, **config["providers"][provider])
         callback = self.runner or invoke
-        if task_id and request.role in {"planner", "reviewer"}:
+        if task_id and request.role != "coordinator":
+            task = self._task(task_id)
+            index = task["unit_index"]
+            if index < len(task["units"]) and provider in task["units"][index].get("exhausted_providers", []):
+                error = ProviderBlocked("This provider's subscription quota was exhausted in the current recovery cycle.", provider=provider)
+                error.role = request.role
+                error.quota_scope = "provider"
+                raise error
+        if task_id and brief_planner(provider, spec.model, request.role):
+            # A persistent empty directory gives the native session a stable
+            # root without loading project instructions, files or Git history.
+            key = hashlib.sha256((session_key or request.role).encode()).hexdigest()
+            root = self.data_dir / "consultations" / task_id / key
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            request = replace(request, cwd=root, isolated_workspace=False, allow_subagents=False)
+        elif task_id and request.role in {"planner", "reviewer"}:
             request = replace(request, isolated_workspace=True)
         if provider == "claude" and task_id:
             request = replace(request, interactive_permissions=True)
@@ -1332,10 +1374,11 @@ class Controller:
                 prompt = (
                     "Answer the request and choose any necessary action. For implementation, choose the route by complexity: "
                     "Sonnet is the normal implementer; request Codex planning/review when useful, with Opus or Fable only when justified and available. "
-                    "For automatic routing, use Sol for routine Codex planning and review when available. Reserve Astra for focused difficult decisions or critical independent judgement where its strengths materially matter. "
-                    "Do not spend a scarce premium turn on open-ended repository exploration, repeated long checks or routine follow-ups: have adequate workers collect concrete evidence first. Neon owns those iterations. Preserve explicit owner model choices. "
-                    "Planning and review may be omitted for suitable work. Explicit session/message choices win. "
-                    "A planner also reviews in its original conversation unless independent_review is justified. "
+                    "You own discovery, user communication, coordination and delivery. For substantial architectural or integration work consult Astra using a compact technical brief containing the relevant findings, exact constraints, dependencies, proposed decisions and uncertainties. Astra plans from this evidence without repository tools. If it asks for a missing fact, collect and return that specific evidence. Do not delegate a second broad discovery. "
+                    "Choose role-specific models using models[].role: Astra for difficult planning, Sonnet for implementation, Sol for bounded review and technical analysis, Terra for mechanical checks. Use Opus or Fable for tightly scoped difficult reasoning only when justified and available without paid credits. Do not let specialists change the agreed architecture or scope. "
+                    "Split large work into coherent independently verifiable increments with precise deliverables, file scope and acceptance checks. Use available subscriptions rather than exhausting a single premium model. Preserve explicit owner model choices. "
+                    "Planning and review may be omitted for suitable work, not to bypass required evidence. Explicit session/message choices win. Reuse relevant native sessions; brief-only Astra planning is separate from repository review. "
+                    "Ensure unresolved work continues; a model claiming completion is not acceptance. "
                     "Preserve the complete request in goal and worker instructions. Enable native subagents only when useful. "
                     "For normal authorised implementation, choose delivery=apply to apply verified local changes automatically; choose ready if the user requests a separate branch or review before applying. Do not push or deploy without authorisation. For a running task, steer it. Do not claim unexecuted actions. "
                     "Use listed model IDs/efforts. Select checks appropriate to this task; configured checks remain mandatory, discovered commands are suggestions. Propose additional checks when useful; workers can run them through their normal native tool permissions. Prefer available clients; the same model through another subscribed client is an option if its strengths and required tools are preserved. Quality takes priority over quota, then speed. "
@@ -1447,7 +1490,18 @@ class Controller:
         config = task["config"]
         # An empty replacement list does not remove an accepted review stage.
         reviewers = decision["reviewers"] if decision["action"] == "reroute" and decision["reviewers"] else unit["required_reviewers"]
-        proposed = {**unit, "required_reviewers": unit.get("mandated_reviewers", []), "reviewers": reviewers, "models": decision["models"] or [{"provider": provider, "model": profile["model"], "effort": profile["effort"]} for provider, profile in unit.get("provider_profiles", {}).items()], "routing_reason": decision["message"][:2000]}
+        choices = {(provider, None): {"provider": provider, "model": profile["model"], "effort": profile["effort"]}
+                   for provider, profile in unit.get("provider_profiles", {}).items()}
+        for key, profile in unit.get("role_profiles", {}).items():
+            role, provider = key.split(":", 1)
+            choices[(provider, role)] = {"provider": provider, "role": role, "model": profile["model"], "effort": profile["effort"]}
+        # Apply shared replacements first, then explicit per-role replacements.
+        for choice in sorted(decision["models"], key=lambda item: item.get("role") is not None):
+            provider, role = choice["provider"], choice.get("role")
+            if role is None:
+                choices = {key: value for key, value in choices.items() if key[0] != provider}
+            choices[(provider, role)] = choice
+        proposed = {**unit, "required_reviewers": unit.get("mandated_reviewers", []), "reviewers": reviewers, "models": list(choices.values()), "routing_reason": decision["message"][:2000]}
         if decision.get("implementer"):
             proposed["implementer"] = decision["implementer"]
         if decision.get("planner") is not None:
@@ -1459,10 +1513,10 @@ class Controller:
         if pins.get("mode") == "manual":
             proposed.update(implementer=pins["implementer"], reviewers=pins["reviewers"])
         route = select_route(proposed, config, self.knowledge.read())
-        route["provider_profiles"] = unit_profiles(proposed, config, list(dict.fromkeys(filter(None, [route["planner"], route["implementer"], *route["required_reviewers"]]))))
+        route.update(self._route_profiles(proposed, config, route))
         previous_planner = unit.get("planner")
-        previous_profile = unit.get("provider_profiles", {}).get(previous_planner, config["providers"].get(previous_planner, {}))
-        planner_profile = route["provider_profiles"].get(route["planner"], {})
+        previous_profile = self._worker_profile(config, unit, previous_planner, "planner")
+        planner_profile = self._worker_profile(config, route, route["planner"], "planner")
         if route["planner"] != previous_planner or any(planner_profile.get(field) != previous_profile.get(field) for field in ("model", "effort")):
             unit.pop("plan", None)
         unit.update(route)
@@ -1483,11 +1537,13 @@ class Controller:
         provider = conversation["provider"] if conversation else config["roles"]["coordinator"]
         context = {
             "goal": task["goal"], "unit": unit["instructions"], "purpose": purpose,
-            "route": {key: unit.get(key) for key in ("planner", "implementer", "required_reviewers", "provider_profiles")},
+            "accepted_plan": unit.get("plan"),
+            "original_request": ((task.get("routing") or {}).get("source_message") or {}).get("content"),
+            "route": {key: unit.get(key) for key in ("planner", "implementer", "required_reviewers", "provider_profiles", "role_profiles")},
             "overrides": config.get("conversation_settings", {}).get("settings", {}),
             "policy": config["routing"], "models": [{"provider": profile["provider"], "status": profile["catalogue_status"], "message": profile["catalogue_message"], "models": profile["model_options"]} for profile in conversation_options(config)["profiles"]],
         }
-        prompt = message + "\n\n" + purpose + "\nReply directly. Discuss disagreement on its merits and select the next action. Use ask_user only for information or authority that is actually missing. A quota fallback must preserve quality and the required model strengths; otherwise choose wait. Prefer adequate available models for routine work; reserve scarce premium models for specific difficult decisions. Use existing evidence rather than repeating broad investigations. No paid services or credits.\n\nContext:\n" + encode(context)
+        prompt = message + "\n\n" + purpose + "\nReply directly. Discuss disagreement on its merits and select the next action. Use ask_user only for information or authority that is actually missing. A quota fallback must preserve quality and the required model strengths; otherwise choose wait. Prefer adequate available models for routine work; reserve scarce premium models for specific difficult decisions. Use existing evidence rather than repeating broad investigations. For Astra planning, supply the specific requested excerpts or facts yourself using permitted inspection; do not ask Astra to search the repository. Keep the approved scope and split the work into independently verifiable increments. If a worker reports unresolved issues, continue or reroute the remaining work rather than treating its summary as completion. Use a separate model per role when helpful; use Sonnet for implementation, Sol for bounded review, Astra for difficult planning, and Opus/Fable only for justified specialist reasoning within included usage. No paid services or credits.\n\nContext:\n" + encode(context)
         lock = self._conversation_locks.setdefault(conversation["id"] if conversation else "task:" + task["id"], asyncio.Lock())
         async with lock:
             key = "coordinator:" + provider
@@ -1520,10 +1576,12 @@ class Controller:
         while unit.get("planner") and not unit.get("plan"):
             provider = unit["planner"]
             self._state(task["id"], "planning")
-            config = self._worker_config(task["config"], unit, provider)
+            config = self._worker_config(task["config"], unit, provider, "planner")
             key = self._worker_session_key(task["config"], unit, "planner", provider)
             before = candidate(Path(task["worktree"]))
             prompt = message + "\n\nPlan this."
+            if brief_planner(provider, config["providers"][provider]["model"], "planner"):
+                prompt += "\n\nUse Neon's technical brief. Request only the exact additional evidence required; Neon will collect it and return it in this conversation. Do not restart discovery."
             if not self._task(task["id"])["sessions"].get(key):
                 prompt += "\n\nGoal:\n" + task["goal"]
             steering = self._steering(task["id"])
@@ -1534,7 +1592,7 @@ class Controller:
             assert_unchanged(Path(task["worktree"]), before)
             self.store.receipt(task["id"], task["unit_index"], "planning", result.data["status"], provider=provider, details={"model": result.model, "session_id": result.session_id, "message": _reply(result)})
             self._state(task["id"], "discussing")
-            decision = await self._consult(task, unit, _reply(result), cancel, purpose="Check this plan against the request. Continue accepts it; otherwise reply directly to its author with the needed correction.")
+            decision = await self._consult(task, unit, _reply(result), cancel, purpose="Check this plan against the request. If the planner requests evidence, inspect only the specific missing facts using your permitted tools and return the evidence in message. Continue accepts a ready plan; otherwise reply directly to its author with the needed evidence or correction.")
             assert_unchanged(Path(task["worktree"]), before)
             if decision["action"] in {"wait", "ask_user"}:
                 self.store.update_task(task["id"], pending_action={"kind": "input", "provider": task["config"]["roles"]["coordinator"], "reason": decision["message"], "retry_at": None})
@@ -1553,13 +1611,13 @@ class Controller:
     async def _discuss(self, task: dict, unit: dict, message: str, cancel: asyncio.Event) -> str:
         from .providers import ProviderRequest
         target = unit.get("reply_to")
-        provider = target["provider"] if target else unit.get("planner")
+        provider = target["provider"] if target else None
         role = target["role"] if target else "planner"
         if not provider or provider == unit["implementer"]:
             return await self._decision(task, unit, message, cancel, purpose="Resolve this implementation question or disagreement.")
         self._state(task["id"], "discussing")
         key = self._worker_session_key(task["config"], unit, role, provider)
-        config = self._worker_config(task["config"], unit, provider)
+        config = self._worker_config(task["config"], unit, provider, role)
         schema = REVIEW_SCHEMA if role == "reviewer" else PLAN_SCHEMA
         result = await self._invoke(provider, config, ProviderRequest(prompt=message + "\n\nRespond to this.", cwd=Path(task["worktree"]), role=role, session_id=self._task(task["id"])["sessions"].get(key), schema=schema), cancel, task_id=task["id"], conversation_id=task["conversation_id"], session_key=key)
         self._save_session(task["id"], key, result.session_id)
@@ -1622,29 +1680,33 @@ class Controller:
         provider = getattr(error, "provider", "")
         role = getattr(error, "role", "")
         failures = unit.setdefault("quota_failures", []) if unit else []
-        failed_profile = unit.get("provider_profiles", {}).get(provider, task["config"]["providers"].get(provider, {})) if unit else {}
+        failed_profile = self._worker_profile(task["config"], unit, provider, role) if unit else {}
         failed = [provider, failed_profile.get("model", ""), failed_profile.get("effort", "")]
-        if unit and failed not in failures:
-            failures.append(failed)
+        exhausted = unit.setdefault("exhausted_providers", []) if unit else []
+        if getattr(error, "quota_scope", None) == "provider" and provider not in exhausted:
+            exhausted.append(provider)
+        if unit:
+            if failed not in failures:
+                failures.append(failed)
             self._save_unit(task["id"], task["unit_index"], unit)
         if unit and provider and provider != task["config"]["roles"]["coordinator"]:
             try:
                 problem = "cannot safely exclude credit spending" if wait_kind == "billing" else "reached a usage limit"
-                decision = await self._consult(task, unit, str(error), cancel, purpose=f"The {role} provider {provider} {problem}. Reroute only if an available subscription model preserves the required quality and strengths. Set quality_preserved true only with a reason; otherwise wait. Do not remove a required stage. Already unavailable in this cycle: " + encode(failures) + (" The entire provider subscription allowance is exhausted; choose a different provider, not another model on that account." if getattr(error, "quota_scope", None) == "provider" else ""))
+                decision = await self._consult(task, unit, str(error), cancel, purpose=f"The {role} provider {provider} {problem}. Reroute only if an available subscription model preserves the required quality and strengths. Set quality_preserved true only with a reason; otherwise wait. Do not remove a required stage. Already unavailable in this cycle: " + encode(failures) + " Exhausted accounts: " + encode(exhausted) + ". Do not select another model on an exhausted account; replace it in every unfinished role where quality and owner policies permit.")
                 if decision["action"] == "reroute" and decision.get("quality_preserved") is True:
                     candidate_unit = copy.deepcopy(unit)
                     self._change_route(task, candidate_unit, decision, persist=False)
                     target = candidate_unit.get("implementer") if role == "implementer" else candidate_unit.get("planner") if role == "planner" else None
                     preserved_stage = bool(target) if role in {"implementer", "planner"} else bool(candidate_unit["required_reviewers"])
                     targets = [target] if target else candidate_unit["required_reviewers"]
-                    target_profiles = [[name, candidate_unit["provider_profiles"][name]["model"], candidate_unit["provider_profiles"][name]["effort"]] for name in targets]
+                    target_profiles = [[name, self._worker_profile(task["config"], candidate_unit, name, role)["model"],
+                                        self._worker_profile(task["config"], candidate_unit, name, role)["effort"]] for name in targets]
                     changed = failed not in target_profiles
                     available = all(key not in failures and any(option["id"] == key[1] and option.get("availability") == "available" for option in model_options(task["config"], key[0])) for key in target_profiles)
                     # A workspace-wide Codex exhaustion applies to its other
                     # models as well. A different model on that account is not
                     # an available replacement until included usage resets.
-                    exhausted_provider = getattr(error, "quota_scope", None) == "provider"
-                    if exhausted_provider and any(key[0] == provider for key in target_profiles):
+                    if any(key[0] in exhausted for key in target_profiles):
                         available = False
                     if preserved_stage and changed and available:
                         if role == "implementer":
@@ -1708,7 +1770,7 @@ class Controller:
                             unit["status"] = "implementing"
                             provider = unit.get("implementer", config["roles"]["implementer"])
                             key = self._worker_session_key(config, unit, "implementer", provider)
-                            worker_config = self._worker_config(config, unit, provider)
+                            worker_config = self._worker_config(config, unit, provider, "implementer")
                             session_id = self._task(task_id)["sessions"].get(key)
                             implementation_head = git(root, "rev-parse", "HEAD").decode().strip()
                             body = unit.get("feedback") or unit.get("plan") or unit["instructions"]
@@ -1720,6 +1782,7 @@ class Controller:
                             steering = self._steering(task_id)
                             if steering and (not session_id or unit.get("steering_version") != steering_version):
                                 prompt += "\n\nUser instructions:\n" + steering
+                            prompt += "\n\nComplete every assigned requirement. Follow the accepted plan and project rules; propose material deviations to Neon rather than implementing them. Do not add unsolicited features, alter unrelated files, weaken tests, or declare completion with unresolved issues."
                             if unit.get("worker_checks"):
                                 prompt += "\n\nRun these task-specific checks with your native tools, respecting permissions and project requirements. Report the actual commands and results; fix failures within scope, and identify any checks you could not run:\n" + encode(unit["worker_checks"])
                             unit.update(attempts=attempt + 1, steering_version=steering_version)
@@ -1734,8 +1797,20 @@ class Controller:
                             self.store.receipt(task_id, index, "implementation", result.data["status"], provider=provider, details={"model": result.model, "requested_model": worker_config["providers"][provider]["model"], "requested_effort": worker_config["providers"][provider]["effort"], "session_id": result.session_id, "summary": _reply(result), "issues": result.data["issues"], "attempt": attempt + 1})
                             if git(root, "rev-parse", "HEAD").decode().strip() != implementation_head:
                                 raise ControllerError("The implementation worker created or changed a commit. The controller cannot accept unreviewed history; work was preserved for inspection.")
-                            if result.data["status"] != "complete":
-                                unit["feedback"] = await self._discuss(task, unit, _reply(result), cancel)
+                            if result.data["status"] != "complete" or result.data["issues"]:
+                                message = _reply(result)
+                                if result.data["status"] == "complete":
+                                    # A successful exit or a "complete" label
+                                    # cannot close an increment with known gaps.
+                                    message += "\n\nUnresolved issues: " + encode(result.data["issues"]) + "\nFinish these within the accepted scope before returning complete."
+                                    marker = encode([candidate(root).fingerprint, result.data["issues"]])
+                                    if marker != unit.get("last_incomplete"):
+                                        unit["feedback"] = message
+                                    else:
+                                        unit["feedback"] = await self._decision(task, unit, message, cancel, purpose="The worker reports completion but the same issues remain. Choose a concrete correction or a suitable replacement. Do not accept incomplete work.")
+                                    unit["last_incomplete"] = marker
+                                else:
+                                    unit["feedback"] = await self._discuss(task, unit, message, cancel)
                                 self._save_unit(task_id, index, unit)
                                 continue
                             expected = candidate(root)
@@ -1747,9 +1822,34 @@ class Controller:
                                                             "independently_executed": False})
                             unit.update(pending_candidate={"fingerprint": expected.fingerprint, "head": expected.head, "files": expected.files}, implementation_result=implementation_result, feedback="")
                             self._save_unit(task_id, index, unit)
-                        # The actual changed files are reviewed. A predicted file
-                        # list must not block a necessary in-scope dependency edit.
+                        # A file prediction is not permission to expand scope.
+                        # Necessary dependency edits may be accepted by Neon,
+                        # but an unexpected path cannot silently reach a commit.
                         unit["changed_files"] = list(expected.files)
+                        scopes = [Path(path) for path in unit["files"]]
+                        outside = [path for path in expected.files if scopes and not any(
+                            Path(path) == scope or scope in Path(path).parents for scope in scopes)]
+                        scope_evidence = [expected.fingerprint, steering_version]
+                        if outside and unit.get("scope_accepted") != scope_evidence:
+                            self._state(task_id, "discussing")
+                            decision = await self._consult(task, unit, "Changes outside the predicted file scope: " + encode(outside), cancel,
+                                purpose="Inspect the exact changes against the original request and accepted plan. Continue only if every unexpected change is necessary and authorised. Otherwise request a correction, reroute or ask the user if new authority is essential. Do not expand scope.")
+                            assert_unchanged(root, expected)
+                            if decision["action"] == "continue":
+                                unit["scope_accepted"] = scope_evidence
+                                self.store.receipt(task_id, index, "scope", "approved", fingerprint=expected.fingerprint, details={"paths": outside, "reason": decision["message"], "steering_version": steering_version})
+                            elif decision["action"] in {"wait", "ask_user"}:
+                                self.store.update_task(task_id, pending_action={"kind": "input" if decision["action"] == "ask_user" else "wait", "provider": task["config"]["roles"]["coordinator"], "reason": decision["message"], "retry_at": None})
+                                raise ControllerError(decision["message"])
+                            else:
+                                if decision["action"] == "reroute":
+                                    self._change_route(task, unit, decision)
+                                if decision["action"] == "replan":
+                                    unit.pop("plan", None)
+                                    unit["plan_feedback"] = decision["message"]
+                                unit.update(feedback=decision["message"], pending_candidate=None)
+                                self._save_unit(task_id, index, unit)
+                                continue
                         self._save_unit(task_id, index, unit)
                         feedbacks: list[str] = []
                         self._state(task_id, "validating")
@@ -1775,7 +1875,7 @@ class Controller:
                             for reviewer in unit["required_reviewers"]:
                                 self._state(task_id, "reviewing")
                                 key = self._worker_session_key(config, unit, "reviewer", reviewer)
-                                reviewer_config = self._worker_config(config, unit, reviewer)
+                                reviewer_config = self._worker_config(config, unit, reviewer, "reviewer")
                                 session_id = self._task(task_id)["sessions"].get(key)
                                 previous_reviews = self.store.all("SELECT * FROM receipts WHERE task_id=? AND unit_index=? AND kind='review' AND provider=? AND fingerprint=? AND status='approved' ORDER BY id DESC", (task_id, index, reviewer, expected.fingerprint))
                                 if any(receipt["details"].get("session_key") == key and receipt["details"].get("steering_version", 0) == steering_version and all(receipt["details"].get("requested_" + field) == reviewer_config["providers"][reviewer][field] for field in ("model", "effort")) for receipt in previous_reviews):
@@ -1783,6 +1883,9 @@ class Controller:
                                 review_prompt = _reply(implementation_result) + "\n\nReview the implementation."
                                 if not session_id:
                                     review_prompt += "\n\nGoal:\n" + task["goal"] + "\n\n" + unit["instructions"]
+                                if not session_id and unit.get("plan") and not unit.get("independent_review"):
+                                    review_prompt += "\n\nAccepted plan:\n" + unit["plan"]
+                                review_prompt += "\n\nCheck the actual candidate against every assigned requirement and the permitted scope, not the implementer's completion claim. Identify omitted work and unsolicited changes."
                                 # Only this candidate's latest validation is relevant. Earlier
                                 # failures are not reintroduced as unresolved findings.
                                 check_rows = self.store.all("SELECT * FROM receipts WHERE task_id=? AND unit_index=? AND kind='validation' AND fingerprint=? ORDER BY id DESC", (task_id, index, expected.fingerprint))

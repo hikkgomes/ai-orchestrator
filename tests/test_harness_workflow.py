@@ -797,3 +797,143 @@ def test_workspace_credit_exhaustion_reroutes_to_an_independent_provider(tmp_pat
         finally:
             await controller.close()
     asyncio.run(scenario())
+
+
+def test_astra_consults_on_brief_and_sol_reviews_with_separate_session(tmp_path):
+    calls = []
+    plan = "Use the existing schema, preserving its order."
+    evidence = "Schema excerpt: id, label"
+    builds = 0
+
+    async def runner(spec, request, **kwargs):
+        nonlocal builds
+        calls.append((spec.model, request.role, request.session_id, request.cwd))
+        if request.role == "planner":
+            assert spec.model == "gpt-6.2-astra" and spec.effort == "high"
+            assert not request.isolated_workspace and not request.allow_subagents
+            assert "consultations" in request.cwd.parts and list(request.cwd.iterdir()) == []
+            if request.session_id is None:
+                assert "Preserve the schema" in request.prompt
+                return result(spec, request, {"status": "discuss", "message": "Provide the schema excerpt."}, "astra-brief")
+            assert request.session_id == "astra-brief"
+            assert evidence in request.prompt
+            return result(spec, request, {"status": "ready", "message": plan})
+        if request.role == "coordinator":
+            if request.prompt.startswith("Provide the schema excerpt."):
+                return result(spec, request, decision(evidence))
+            assert request.prompt.startswith(plan)
+            return result(spec, request, decision("Accept the plan."))
+        if request.role == "implementer":
+            builds += 1
+            if builds == 1:
+                assert request.prompt.startswith(plan)
+                (request.cwd / "schema.txt").write_text("id")
+                return result(spec, request, {"status": "complete", "summary": "Implemented.", "issues": ["label is missing"]})
+            assert "label is missing" in request.prompt
+            assert request.session_id is not None
+            (request.cwd / "schema.txt").write_text("id,label")
+            return result(spec, request, {"status": "complete", "summary": "Both fields are present.", "issues": []})
+        assert request.role == "reviewer" and spec.model == "gpt-6.2-sol"
+        assert request.session_id is None and request.isolated_workspace
+        assert (request.cwd / "schema.txt").read_text() == "id,label"
+        return result(spec, request, approved(request))
+
+    async def scenario():
+        controller, project = await setup(tmp_path, runner)
+        try:
+            config = controller._configuration(Path(project["path"]))
+            config["providers"]["codex"].update(model="gpt-6.2-sol", effort="high")
+            config["model_catalogue"]["providers"]["codex"] = {
+                "status": "ready", "models": [
+                    {"id": name, "label": name, "availability": "available",
+                     "efforts": [{"value": "high", "label": "High"}], "default_effort": "high"}
+                    for name in ("gpt-6.2-astra", "gpt-6.2-sol")
+                ]}
+            units = [{"title": "Schema", "instructions": "Preserve the schema", "files": ["schema.txt"],
+                      "planner": "codex", "implementer": "claude", "reviewers": ["codex"],
+                      "models": [{"provider": "codex", "role": "planner", "model": "gpt-6.2-astra", "effort": "high"},
+                                 {"provider": "codex", "role": "reviewer", "model": "gpt-6.2-sol", "effort": "high"}]}]
+            task = await controller.start_task(project["id"], "Preserve both fields", units, _config_snapshot=config)
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == "ready", saved["error"]
+            assert builds == 2
+            assert [role for _, role, _, _ in calls] == ["planner", "coordinator", "planner", "coordinator", "implementer", "implementer", "reviewer"]
+            assert calls[0][3] == calls[2][3]
+            assert saved["units"][0]["role_profiles"]["planner:codex"]["model"] == "gpt-6.2-astra"
+            assert len([r for r in saved["receipts"] if r["kind"] == "commit"]) == 1
+            assert any(r["kind"] == "review" and r["details"]["requested_model"] == "gpt-6.2-sol" for r in saved["receipts"])
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+def test_unexpected_changes_cannot_commit_without_scope_acceptance(tmp_path):
+    async def runner(spec, request, **kwargs):
+        if request.role == "implementer":
+            (request.cwd / "allowed.txt").write_text("requested")
+            (request.cwd / "unrelated.txt").write_text("unsolicited")
+            return result(spec, request, {"status": "complete", "summary": "Done.", "issues": []})
+        if request.role == "coordinator":
+            assert "unrelated.txt" in request.prompt
+            return result(spec, request, decision("The new file requires owner authority.", "ask_user"))
+        pytest.fail("The controller must not review or commit the unapproved scope.")
+
+    async def scenario():
+        controller, project = await setup(tmp_path, runner)
+        try:
+            task = await controller.start_task(project["id"], "Write allowed.txt",
+                [{"title": "Allowed change", "files": ["allowed.txt"], "reviewers": []}])
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == "blocked"
+            assert saved["pending_action"]["kind"] == "input"
+            assert not any(r["kind"] == "commit" for r in saved["receipts"])
+            assert (Path(saved["worktree"]) / "unrelated.txt").is_file()
+            assert not (Path(project["path"]) / "unrelated.txt").exists()
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+def test_account_exhaustion_does_not_invoke_another_model_for_later_role(tmp_path):
+    calls = []
+
+    async def runner(spec, request, **kwargs):
+        calls.append((spec.provider, request.role))
+        if request.role == "coordinator":
+            if "reached a usage limit" in request.prompt:
+                if ("codex", "reviewer") in calls:
+                    pytest.fail("The exhausted Codex reviewer was invoked.")
+                if "The reviewer provider codex" in request.prompt:
+                    return result(spec, request, decision("Use Gemini for review.", "reroute", quality_preserved=True, reviewers=["agy"]))
+                return result(spec, request, decision("Use Gemini to complete planning.", "reroute", quality_preserved=True, planner="agy"))
+            return result(spec, request, decision())
+        if request.role == "planner":
+            if spec.provider == "codex":
+                error = ProviderBlocked("Your workspace is out of credits.", provider="codex")
+                error.quota_scope = "provider"
+                raise error
+            return result(spec, request, {"status": "ready", "message": "Write the requested file."})
+        if request.role == "implementer":
+            (request.cwd / "done.txt").write_text("done")
+            return result(spec, request, {"status": "complete", "summary": "Done.", "issues": []})
+        assert spec.provider == "agy"
+        return result(spec, request, approved(request))
+
+    async def scenario():
+        controller, project = await setup(tmp_path, runner)
+        try:
+            config = controller._configuration(Path(project["path"]))
+            for provider in config["model_catalogue"]["providers"].values():
+                provider["models"][0]["availability"] = "available"
+            task = await controller.start_task(project["id"], "Write file", [{"title": "Write file", "planner": "codex", "implementer": "claude", "reviewers": ["codex"]}], _config_snapshot=config)
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == "ready", saved["error"]
+            assert calls.count(("codex", "planner")) == 1
+            assert ("codex", "reviewer") not in calls
+            assert ("agy", "reviewer") in calls
+        finally:
+            await controller.close()
+    asyncio.run(scenario())

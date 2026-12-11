@@ -618,3 +618,17 @@ def test_exhausted_codex_subscription_preflight_preserves_reported_reset(monkeyp
         asyncio.run(providers._codex_subscription_preflight(ProviderSpec("codex", "codex"), None, None))
     assert raised.value.quota_scope == "provider"
     assert raised.value.retry_at_epoch == 1797003754
+
+
+def test_astra_planner_disables_discovery_tools_without_changing_review(tmp_path):
+    spec = ProviderSpec("codex", "codex", "gpt-6.2-astra", "high")
+    plan = ProviderRequest("Technical evidence", tmp_path, "planner", isolated_workspace=True, allow_subagents=True)
+    argv, payload = build_command(spec, plan)
+    assert argv[argv.index("--sandbox") + 1] == "read-only"
+    disabled = [argv[i + 1] for i, value in enumerate(argv) if value == "--disable"]
+    assert {"shell_tool", "plugins", "remote_plugin", "multi_agent", "multi_agent_v2"} <= set(disabled)
+    assert "mcp_servers={}" in argv and 'web_search="disabled"' in argv
+    assert b"Technical evidence" in payload and b"request the exact file excerpt" in payload
+    review, _ = build_command(spec, ProviderRequest("Review", tmp_path, "reviewer", isolated_workspace=True))
+    assert "shell_tool" not in review and "mcp_servers={}" not in review
+    assert review[review.index("--sandbox") + 1] == "workspace-write"

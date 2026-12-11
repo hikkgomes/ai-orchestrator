@@ -854,8 +854,14 @@ def test_summary_uses_actual_state_and_does_not_publish_a_stale_integration_clai
     run(scenario())
 
 def test_planned_file_list_does_not_block_needed_dependency_changes(tmp_path, repository):
+    async def coordinator(spec, request, kwargs):
+        assert "Changes outside the predicted file scope" in request.prompt
+        assert "change-1.txt" in request.prompt
+        data = {"message": "The dependency change is necessary and authorised.", "action": "continue",
+                "implementer": None, "planner": None, "reviewers": [], "models": []}
+        return ProviderResult("agy", "test", "scope-coordinator", json.dumps(data), data, 0)
     async def scenario():
-        controller, project = await setup(tmp_path, repository, Worker())
+        controller, project = await setup(tmp_path, repository, Worker(coordinator=coordinator))
         try:
             task = await controller.start_task(project["id"], "Add required implementation and dependencies",
                 units=[{"title": "Change", "files": ["README.md"]}])
@@ -863,6 +869,8 @@ def test_planned_file_list_does_not_block_needed_dependency_changes(tmp_path, re
             result = controller.task(task["id"])
             assert result["status"] == "ready", result["error"]
             assert result["units"][0]["changed_files"] == ["change-1.txt"]
+            scope = next(r for r in result["receipts"] if r["kind"] == "scope")
+            assert scope["status"] == "approved" and scope["details"]["paths"] == ["change-1.txt"]
             review = next(r for r in result["receipts"] if r["kind"] == "review")
             assert review["details"]["reviewed_files"] == ["change-1.txt"]
         finally:

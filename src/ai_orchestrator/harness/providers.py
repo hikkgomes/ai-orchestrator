@@ -196,6 +196,11 @@ def _agy_settings(request: ProviderRequest) -> dict[str, Any]:
         raise ProviderBlocked("Cannot preserve the existing Antigravity permission settings; fix its settings.json or inspection workspace before retrying.", provider="agy") from error
 
 
+def brief_planner(provider: str, model: str, role: str) -> bool:
+    """Astra plans from the coordinator's evidence, not from repository tools."""
+    return provider == "codex" and model == "gpt-6.2-astra" and role == "planner"
+
+
 def build_command(spec: ProviderSpec, request: ProviderRequest, schema_path: Path | None = None, *, codex_harness_override: str | None = None) -> tuple[list[str], bytes]:
     """Construct an argv and stdin payload; prompts never appear in argv."""
     if spec.provider not in _PROVIDERS:
@@ -207,20 +212,30 @@ def build_command(spec: ProviderSpec, request: ProviderRequest, schema_path: Pat
     if request.session_id is not None and (not request.session_id or request.session_id.startswith("-") or "\x00" in request.session_id):
         raise ProviderError("An exact non-empty session ID is required")
     readonly = request.role != "implementer"
-    isolated_review = readonly and request.isolated_workspace
+    advisory = brief_planner(spec.provider, spec.model, request.role)
+    isolated_review = readonly and request.isolated_workspace and not advisory
     prompt = request.prompt
-    if readonly:
+    if advisory:
+        prompt += "\n\nYou are the strategic planner. Reason over the supplied evidence only. Do not explore repositories, run tools, or delegate. If a material fact is missing, return discuss and request the exact file excerpt, symbol, dependency, test result or decision needed from Neon. Distinguish facts from assumptions. Return an ordered, scoped implementation plan with acceptance criteria and independently verifiable increments. Do not expand the authorised scope."
+    elif readonly:
         prompt += "\n\nInspect and research without changing implementation files. Run appropriate permitted checks; keep any build or test artefacts out of tracked source. Do not commit, push, deploy or make unauthorised external changes. Report missing evidence only when it actually prevents your assigned work."
 
     if spec.provider == "codex":
         args = [spec.executable, "--no-daemon"]
         if readonly or not request.allow_subagents:
             args += ["--disable", "multi_agent", "--disable", "multi_agent_v2"]
+        if advisory:
+            # Invocation-local settings only; ordinary native Codex and reviewers
+            # retain their tools. Empty MCP table and disabled plugins also
+            # prevent indirect tool access and recursive orchestration.
+            args += ["--disable", "shell_tool", "--disable", "plugins", "--disable", "remote_plugin",
+                     "-c", "mcp_servers={}", "-c", 'web_search="disabled"']
         args += ["exec", "--sandbox", "read-only" if readonly and not isolated_review else "workspace-write", "-c", 'forced_login_method="chatgpt"', "-c", 'model_provider="openai"']
         # A local plugin gets a qualified server namespace. Disable its stable
         # catalog identity for this worker only; keep all other plugins intact.
-        args += ["-c", f'plugins."{_HARNESS_PLUGIN_ID}".enabled=false']
-        if codex_harness_override is not None:
+        if not advisory:
+            args += ["-c", f'plugins."{_HARNESS_PLUGIN_ID}".enabled=false']
+        if not advisory and codex_harness_override is not None:
             args += ["-c", codex_harness_override]
         if request.session_id:
             args += ["resume", request.session_id]
@@ -695,8 +710,9 @@ async def invoke(
             await _auth_preflight(spec, cwd, env, cancel_event)
             if spec.provider == "codex":
                 await _codex_subscription_preflight(spec, cancel_event, on_event)
-                override = await _codex_harness_override(spec, cwd, env, cancel_event)
-                args, payload = build_command(spec, request, schema_path, codex_harness_override=override)
+                if not brief_planner(spec.provider, spec.model, request.role):
+                    override = await _codex_harness_override(spec, cwd, env, cancel_event)
+                    args, payload = build_command(spec, request, schema_path, codex_harness_override=override)
             if cancel_event is not None and cancel_event.is_set():
                 raise ProviderCancelled("Provider invocation cancelled before launch", provider=spec.provider, session_id=request.session_id)
             process = await asyncio.create_subprocess_exec(*args, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=os.name == "posix", limit=_MAX_LINE)

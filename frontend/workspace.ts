@@ -75,7 +75,11 @@ function optionsFor(key = drafts.active) { return projectFor(key)?.conversation_
 function settingsFor(key = drafts.active): ChatSettings { return normaliseSettings((snapshot.conversations || []).find((item: Value) => item.id === key)?.settings || drafts.get(key)?.settings); }
 function providerLabel(provider: string) { return provider === "agy" || provider === "google" ? "Gemini" : provider === "codex" ? "Codex" : provider === "claude" ? "Claude" : provider === "external" ? "Original chat" : provider || "Gemini"; }
 function recordedName(provider: string, profile?: Value) { return [providerLabel(provider), profile?.label || profile?.model, profile?.effort].filter(Boolean).join(" · "); }
-function recordedTeam(unit: Value) { const reviewers = unit.reviewers || unit.required_reviewers || []; return `${recordedName(unit.implementer, unit.provider_profiles?.[unit.implementer])} builds${reviewers.length ? ` · ${reviewers.map((provider: string) => recordedName(provider, unit.provider_profiles?.[provider])).join(", ")} reviews` : ""}`; }
+function recordedTeam(unit: Value) {
+    const reviewers = unit.reviewers || unit.required_reviewers || [];
+    const name = (provider: string, role: string) => recordedName(provider, unit.role_profiles?.[role + ":" + provider] || unit.provider_profiles?.[provider]);
+    return [unit.planner ? name(unit.planner, "planner") + " plans" : "", name(unit.implementer, "implementer") + " builds", reviewers.length ? reviewers.map((provider: string) => name(provider, "reviewer")).join(", ") + " reviews" : ""].filter(Boolean).join(" · ");
+}
 const runningStates = ["queued", "planning", "implementing", "validating", "reviewing", "discussing", "running", "cancelling"];
 function status(value: string) {
     const labels: Record<string, string> = { queued: "Waiting", planning: "Planning", implementing: "Building", validating: "Checking", reviewing: "Reviewing", blocked: "Needs attention", interrupted: "Interrupted", ready: "Ready to apply", integrated: "Changes applied", cancelled: "Stopped", completed: "Done", processing: "Replying", discussing: "Discussing", waiting_for_quota: "Waiting for quota", waiting_for_approval: "Needs approval", cancelling: "Stopping" };

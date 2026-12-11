@@ -1708,3 +1708,15 @@ test('reply activity displays actual model and native progress without replacing
         await until(() => f.document.querySelector('[data-message-id="13"]'));
     } finally { f.close(); }
 });
+
+test('work card identifies distinct planner and reviewer models on one provider', async () => {
+    const state = initial();
+    state.conversations = [chat('c1', 'p1', 'Role-specific work')];
+    state.tasks = [{ id: 't1', conversation_id: 'c1', project_id: 'p1', goal: 'Implement schema', status: 'ready', units: [{ title: 'Schema', status: 'completed', planner: 'codex', implementer: 'claude', reviewers: ['codex'], provider_profiles: { claude: { label: 'Sonnet', effort: 'high' }, codex: { label: 'Sol', effort: 'high' } }, role_profiles: { 'planner:codex': { label: 'Astra', effort: 'high' } } }] }];
+    const f = await fixture({ state });
+    try {
+        await select(f, 'Role-specific work');
+        await until(() => f.document.querySelector('.work-card'));
+        assert.match(f.document.querySelector('.work-card').textContent, /Codex · Astra · high plans · Claude · Sonnet · high builds · Codex · Sol · high reviews/);
+    } finally { f.close(); }
+});

@@ -24,13 +24,13 @@ Under **Settings → Voice on this device**, choose the speech language. Speech 
 
 Leave **Auto** selected for the coordinator to choose planning, implementation and review. Use **Chat settings** or **Auto** beside the composer to configure models, supported reasoning levels and routing for the conversation. **Choose team** lets you specify the builder and reviewers. **Refresh models** reads the selected host's connected clients.
 
-Use **This message → Use for next message** for a one-message override. It clears after sending. Existing work retains its original settings. Normal review can continue the planner's session; select **Fresh review conversation** for an independent review.
+Use **This message → Use for next message** for a one-message override. It clears after sending. Existing work retains its original settings. Normal review can continue a compatible planner session; Astra's brief-only planning and a different review model always use separate sessions. Select **Fresh review conversation** for an independent review.
 
 ## Follow work and handle approvals
 
 Work appears in the chat. **Details** contains changes, checks and collapsed worker discussions with their exact replies. Open the project-files button to browse files.
 
-Relay uses existing native permission policies. The coordinator inspects the project; planners and reviewers may run permitted checks in the isolated task workspace without changing implementation source. Native owner ask/deny rules remain in force. Live Claude task-role permission requests expose the actual requested action. **Allow once** or **Deny** applies to that action only. Other provider denials may require resolving access in the native client on the execution host and then selecting **Resume**. Resume alone grants no permission.
+Relay uses existing native permission policies. The coordinator inspects the project; planners and reviewers may run permitted checks in the isolated task workspace without changing implementation source. Astra instead plans from the supplied brief, with repository tools disabled, and requests specific missing evidence from Neon. Native owner ask/deny rules remain in force. Live Claude task-role permission requests expose the actual requested action. **Allow once** or **Deny** applies to that action only. Other provider denials may require resolving access in the native client on the execution host and then selecting **Resume**. Resume alone grants no permission.
 
 **Stop** preserves saved work. **Resume** continues after a resolved blocker. For ordinary authorised implementation, the coordinator can deliver verified local changes automatically. **Apply changes** remains available when a task was explicitly kept separate. Relay starts from the actual working tree, including staged and unstaged work, and preserves existing staging when applying changes to a dirty checkout. It reconciles independent source changes in a separate workspace and re-verifies before delivery. Relay asks the implementer to resolve merge conflicts in isolation; a genuinely unresolved conflict preserves both versions. Publishing or deployment requires its own permission.
 

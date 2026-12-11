@@ -172,24 +172,28 @@ def effective_config(config: dict, snapshot: dict) -> dict:
     return result
 
 
-def unit_profiles(unit: dict, config: dict, providers: list[str]) -> dict:
+def unit_profiles(unit: dict, config: dict, providers: list[str], role: str | None = None) -> dict:
     """Chat pins take precedence; every chosen pair is frozen with the task."""
     proposed = unit.get("models", [])
     if not isinstance(proposed, list):
         raise ConfigError("Increment models must be a list of provider, model and reasoning choices.")
     choices = {}
     for choice in proposed:
-        if not isinstance(choice, dict) or set(choice) - {"provider", "model", "effort"} or not isinstance(choice.get("provider"), str):
+        if not isinstance(choice, dict) or set(choice) - {"provider", "model", "effort", "role"} or not isinstance(choice.get("provider"), str):
             raise ConfigError("Each increment model needs a provider and supports only model and effort.")
         provider = choice["provider"]
-        if provider not in config["providers"] or provider in choices:
-            raise ConfigError("Increment model choices must name each configured provider at most once.")
-        choices[provider] = {key: value for key, value in choice.items() if key != "provider"}
+        selected_role = choice.get("role")
+        if selected_role is not None and (not isinstance(selected_role, str) or selected_role not in {"planner", "implementer", "reviewer"}):
+            raise ConfigError("Increment model choices must name a supported role.")
+        key = (provider, selected_role)
+        if provider not in config["providers"] or key in choices:
+            raise ConfigError("Increment model choices must name each configured provider and role at most once.")
+        choices[key] = {field: value for field, value in choice.items() if field not in {"provider", "role"}}
     pins = config.get("conversation_settings", {}).get("settings", {}).get("providers", {})
     result = {}
     for provider in providers:
         pin = pins.get(provider)
-        choice = pin or choices.get(provider)
+        choice = pin or choices.get((provider, role)) or choices.get((provider, None))
         source = "chat" if pin else "coordinator" if choice else "configured"
         result[provider] = {**resolve_profile(config, provider, choice), "source": source}
     return result
