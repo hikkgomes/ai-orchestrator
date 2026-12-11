@@ -620,8 +620,9 @@ def test_exhausted_codex_subscription_preflight_preserves_reported_reset(monkeyp
     assert raised.value.retry_at_epoch == 1797003754
 
 
-def test_astra_planner_disables_discovery_tools_without_changing_review(tmp_path):
-    spec = ProviderSpec("codex", "codex", "gpt-6.2-astra", "high")
+@pytest.mark.parametrize("model", ["gpt-6-astra", "gpt-6.2-astra", "gpt-6.3-astra"])
+def test_astra_planner_disables_discovery_tools_without_changing_review(tmp_path, model):
+    spec = ProviderSpec("codex", "codex", model, "high")
     plan = ProviderRequest("Technical evidence", tmp_path, "planner", isolated_workspace=True, allow_subagents=True)
     argv, payload = build_command(spec, plan)
     assert argv[argv.index("--sandbox") + 1] == "read-only"

@@ -208,7 +208,7 @@ def _agy_settings(request: ProviderRequest) -> dict[str, Any]:
 
 def brief_planner(provider: str, model: str, role: str) -> bool:
     """Astra plans from the coordinator's evidence, not from repository tools."""
-    return provider == "codex" and model == "gpt-6.2-astra" and role == "planner"
+    return provider == "codex" and model.endswith("-astra") and role == "planner"
 
 
 def build_command(spec: ProviderSpec, request: ProviderRequest, schema_path: Path | None = None, *, codex_harness_override: str | None = None) -> tuple[list[str], bytes]:

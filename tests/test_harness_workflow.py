@@ -799,7 +799,8 @@ def test_workspace_credit_exhaustion_reroutes_to_an_independent_provider(tmp_pat
     asyncio.run(scenario())
 
 
-def test_astra_consults_on_brief_and_sol_reviews_with_separate_session(tmp_path):
+@pytest.mark.parametrize("astra_model", ["gpt-6.2-astra", "gpt-6.3-astra"])
+def test_astra_consults_on_brief_and_sol_reviews_with_separate_session(tmp_path, astra_model):
     calls = []
     plan = "Use the existing schema, preserving its order."
     evidence = "Schema excerpt: id, label"
@@ -809,7 +810,7 @@ def test_astra_consults_on_brief_and_sol_reviews_with_separate_session(tmp_path)
         nonlocal builds
         calls.append((spec.model, request.role, request.session_id, request.cwd))
         if request.role == "planner":
-            assert spec.model == "gpt-6.2-astra" and spec.effort == "high"
+            assert spec.model == astra_model and spec.effort == "high"
             assert not request.isolated_workspace and not request.allow_subagents
             assert "consultations" in request.cwd.parts and list(request.cwd.iterdir()) == []
             if request.session_id is None:
@@ -847,11 +848,11 @@ def test_astra_consults_on_brief_and_sol_reviews_with_separate_session(tmp_path)
                 "status": "ready", "models": [
                     {"id": name, "label": name, "availability": "available",
                      "efforts": [{"value": "high", "label": "High"}], "default_effort": "high"}
-                    for name in ("gpt-6.2-astra", "gpt-6.2-sol")
+                    for name in (astra_model, "gpt-6.2-sol")
                 ]}
             units = [{"title": "Schema", "instructions": "Preserve the schema", "files": ["schema.txt"],
                       "planner": "codex", "implementer": "claude", "reviewers": ["codex"],
-                      "models": [{"provider": "codex", "role": "planner", "model": "gpt-6.2-astra", "effort": "high"},
+                      "models": [{"provider": "codex", "role": "planner", "model": astra_model, "effort": "high"},
                                  {"provider": "codex", "role": "reviewer", "model": "gpt-6.2-sol", "effort": "high"}]}]
             task = await controller.start_task(project["id"], "Preserve both fields", units, _config_snapshot=config)
             await controller.wait_idle()
@@ -860,7 +861,7 @@ def test_astra_consults_on_brief_and_sol_reviews_with_separate_session(tmp_path)
             assert builds == 2
             assert [role for _, role, _, _ in calls] == ["planner", "coordinator", "planner", "coordinator", "implementer", "implementer", "reviewer"]
             assert calls[0][3] == calls[2][3]
-            assert saved["units"][0]["role_profiles"]["planner:codex"]["model"] == "gpt-6.2-astra"
+            assert saved["units"][0]["role_profiles"]["planner:codex"]["model"] == astra_model
             assert len([r for r in saved["receipts"] if r["kind"] == "commit"]) == 1
             assert any(r["kind"] == "review" and r["details"]["requested_model"] == "gpt-6.2-sol" for r in saved["receipts"])
         finally:
