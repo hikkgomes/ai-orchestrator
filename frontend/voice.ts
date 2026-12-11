@@ -1,4 +1,5 @@
 import { renderMessageContent } from "./markdown";
+import { DictationTranscript } from "./dictation";
 
 type DictationEvent = { id: string; type: string; text?: string; error?: string };
 type NativeVoice = (request: {
@@ -22,7 +23,7 @@ type SpeechWindow = Window & {
 type Recording = {
     id: string; scope: string; prefix: string; suffix: string;
     readOnly: boolean; recognition?: Recognition; timer?: number;
-    stopping: boolean; text: string;
+    stopping: boolean; transcript: DictationTranscript;
 };
 type Playback = { id: string; key: string; utterance?: SpeechSynthesisUtterance };
 type Reply = { id?: string | number; role?: string; status?: string; content?: string };
@@ -168,12 +169,13 @@ export class VoiceControls {
     }
     private transcript(recording: Recording, text: string) {
         if (!this.current(recording)) return;
-        const clean = text.trim();
+        const clean = recording.transcript.accept(text);
         if (!clean) return;
-        recording.text = clean;
         const before = recording.prefix && !/\s$/.test(recording.prefix) ? " " : "";
         const after = recording.suffix && !/^[\s.,!?;:)]/.test(recording.suffix) ? " " : "";
         this.input.value = recording.prefix + before + clean + after + recording.suffix;
+        const cursor = recording.prefix.length + before.length + clean.length;
+        this.input.setSelectionRange(cursor, cursor);
         this.input.dispatchEvent(new Event("input", { bubbles: true }));
     }
 
@@ -186,7 +188,7 @@ export class VoiceControls {
         const recording: Recording = {
             id: this.id(), scope: this.context().scope,
             prefix: value.slice(0, start), suffix: value.slice(end),
-            readOnly: this.input.readOnly, stopping: false, text: ""
+            readOnly: this.input.readOnly, stopping: false, transcript: new DictationTranscript()
         };
         this.recording = recording;
         this.input.readOnly = true;
@@ -245,7 +247,7 @@ export class VoiceControls {
             try { recording.recognition?.abort(); } catch { /* Already stopped. */ }
             if (this.native) void this.native({ command: "cancelDictation", id: recording.id }).catch(() => {});
         }
-        this.note(error || (recording.text ? "Review your message, then send." : "No speech captured."), Boolean(error));
+        this.note(error || (recording.transcript.text ? "Dictation stopped. Your text is saved. Tap the microphone to continue, or review and send." : "No speech captured."), Boolean(error));
         this.render(); this.changed();
     }
 

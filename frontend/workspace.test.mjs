@@ -1503,3 +1503,59 @@ test('unavailable browser speech and embedded hosts do not advertise unsupported
         assert.equal(embedded.document.querySelector('#voice-mic').hidden, true);
     } finally { embedded.close(); }
 });
+
+test('native dictation retains every preceding sentence across repeated recogniser snapshot resets', async () => {
+    const commands = [];
+    const f = await fixture({ setup: window => voiceBridge(window, commands) });
+    try {
+        type(f, 'message-input', 'Original draft. ');
+        const input = f.document.querySelector('#message-input');
+        input.setSelectionRange(input.value.length, input.value.length);
+        const mic = f.document.querySelector('#voice-mic');
+        mic.click();
+        const id = commands.find(item => item.command === 'startDictation').id;
+        voiceEvent(f, id, 'dictation-result', { text: 'First requirement is to keep every word in this long explanation, including what was said before a pause.' });
+        voiceEvent(f, id, 'dictation-result', { text: 'Next' });
+        assert.match(input.value, /First requirement is to keep every word/);
+        voiceEvent(f, id, 'dictation-result', { text: 'Next we must test the results before deploying.' });
+        voiceEvent(f, id, 'dictation-result', { text: 'Finally' });
+        voiceEvent(f, id, 'dictation-result', { text: 'Finally retain the earlier requirements.' });
+        voiceEvent(f, id, 'dictation-result', { text: '' });
+        const expected = 'Original draft. First requirement is to keep every word in this long explanation, including what was said before a pause. Next we must test the results before deploying. Finally retain the earlier requirements.';
+        assert.equal(input.value, expected);
+        mic.click();
+        voiceEvent(f, id, 'dictation-ended');
+        assert.equal(input.value, expected);
+        assert.equal(input.selectionStart, expected.length);
+        assert.equal(f.document.querySelector('#send-message').disabled, false);
+        const persisted = JSON.parse(f.window.localStorage.getItem('relay-chat-drafts-v1'));
+        assert.equal(persisted.items[persisted.active].message, expected);
+        mic.click();
+        const next = commands.filter(item => item.command === 'startDictation').at(-1).id;
+        voiceEvent(f, next, 'dictation-result', { text: 'One more requirement.' });
+        voiceEvent(f, next, 'dictation-ended');
+        assert.equal(input.value, expected + ' One more requirement.');
+        assert.equal(f.calls.some(item => item.name === 'harness_send_message'), false);
+    } finally { f.close(); }
+});
+
+test('browser recogniser snapshots cannot erase an earlier utterance after a pause', async () => {
+    let recognition;
+    const f = await fixture({ url: 'https://relay.example/', setup: window => {
+        window.webkitSpeechRecognition = class {
+            constructor() { recognition = this; }
+            start() { this.onstart?.(); }
+            stop() { this.onend?.(); }
+            abort() {}
+        };
+    } });
+    try {
+        f.document.querySelector('#voice-mic').click();
+        recognition.onresult({ results: [[{ transcript: 'Keep this entire initial sentence.' }]] });
+        recognition.onresult({ results: [[{ transcript: 'Then' }]] });
+        recognition.onresult({ results: [[{ transcript: 'Then check the new implementation.' }]] });
+        recognition.onresult({ results: [[{ transcript: 'Finish with a regression test.' }]] });
+        recognition.onend();
+        assert.equal(f.document.querySelector('#message-input').value, 'Keep this entire initial sentence. Then check the new implementation. Finish with a regression test.');
+    } finally { f.close(); }
+});

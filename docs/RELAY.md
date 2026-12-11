@@ -16,7 +16,7 @@ Switching hosts changes the workspace you are viewing. Existing tasks remain own
 
 ## Voice
 
-Use the microphone beside **Send** to dictate a message. Tap it again to stop, review the transcription, then send normally. Click a reply's speaker button to read it aloud; click its stop button to stop playback. The speaker beside Send enables automatic read-aloud of new completed replies in the active chat. It does not replay old messages or read worker transcripts. Long code blocks are skipped in spoken replies.
+Use the microphone beside **Send** to dictate a message. Tap it again to stop, review the transcription, then send normally. Previously dictated sentences are retained if the speech recogniser starts a new recognition window. If recognition ends on its own, tap the microphone again to continue in the same draft. Click a reply's speaker button to read it aloud; click its stop button to stop playback. The speaker beside Send enables automatic read-aloud of new completed replies in the active chat. It does not replay old messages or read worker transcripts. Long code blocks are skipped in spoken replies.
 
 Under **Settings → Voice on this device**, choose the speech language. Speech is handled on the device displaying Relay, regardless of which host executes the work. On macOS, microphone and speech recognition permissions are requested on first use; recognition prefers on-device processing when available. Browser recognition and synthesis depend on the browser and operating system, and browser speech services may use online processing. Relay does not store or upload microphone audio. If browser dictation is unavailable, use your keyboard's built-in dictation.
 
