@@ -30,9 +30,9 @@ Use **This message → Use for next message** for a one-message override. It cle
 
 Work appears in the chat. **Details** contains changes, checks and collapsed worker discussions with their exact replies. Open the project-files button to browse files.
 
-Antigravity coordinators, planners and reviewers can read the selected workspace and run a bounded set of read-only inspection commands. Native owner ask/deny rules still take precedence. Relay does not inherit broad implementer command approvals for these roles, and it does not change native permission files. Live Claude permission requests expose the requested action. **Allow once** or **Deny** applies to that action only. Other provider denials may require resolving access in the native client on the execution host and then selecting **Resume**. Resume alone grants no permission.
+Relay uses existing native permission policies. The coordinator inspects the project; planners and reviewers may run permitted checks in the isolated task workspace without changing implementation source. Native owner ask/deny rules remain in force. Live Claude task-role permission requests expose the actual requested action. **Allow once** or **Deny** applies to that action only. Other provider denials may require resolving access in the native client on the execution host and then selecting **Resume**. Resume alone grants no permission.
 
-**Stop** preserves saved work. **Resume** continues after a resolved blocker. **Apply changes** integrates completed, verified commits into the project's branch. Publishing or deployment requires its own permission.
+**Stop** preserves saved work. **Resume** continues after a resolved blocker. For ordinary authorised implementation, the coordinator can deliver verified local changes automatically. **Apply changes** remains available when a task was explicitly kept separate. Relay starts from the actual working tree, including staged and unstaged work, and preserves existing staging when applying changes to a dirty checkout. It reconciles independent source changes in a separate workspace and re-verifies before delivery. Relay asks the implementer to resolve merge conflicts in isolation; a genuinely unresolved conflict preserves both versions. Publishing or deployment requires its own permission.
 
 ## Connect a phone
 

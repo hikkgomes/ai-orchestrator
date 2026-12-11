@@ -257,17 +257,36 @@ def test_small_increment_still_has_one_independent_review(tmp_path, repository):
     run(scenario())
 
 
-def test_dirty_source_is_preserved_and_task_is_blocked(tmp_path, repository):
+def test_dirty_source_is_the_starting_point_and_delivery_preserves_staging(tmp_path, repository):
+    (repository / "README.md").write_text("Staged owner change.\n")
+    git(repository, "add", "README.md")
+    (repository / "README.md").write_text("Staged owner change.\nUnstaged owner change.\n")
     (repository / "user-work.txt").write_text("Existing uncommitted work")
+    before_index = git(repository, "write-tree")
+    before_head = git(repository, "rev-parse", "HEAD")
+
+    async def implement(spec, request, kwargs, count):
+        assert (request.cwd / "README.md").read_text() == "Staged owner change.\nUnstaged owner change.\n"
+        assert (request.cwd / "user-work.txt").read_text() == "Existing uncommitted work"
+        (request.cwd / "README.md").write_text("Staged owner change.\nUnstaged owner change corrected.\n")
+        (request.cwd / "new.txt").write_text("New implementation")
+
     async def scenario():
-        runner = Worker()
+        runner = Worker(implementer=implement)
         controller, project = await setup(tmp_path, repository, runner)
         try:
-            task = await controller.start_task(project["id"], "Change something")
+            task = await controller.start_task(project["id"], "Finish the owner's existing README changes", _delivery="apply")
             await controller.wait_idle()
-            assert controller.task(task["id"])["status"] == "blocked"
-            assert not runner.calls
+            result = controller.task(task["id"])
+            assert result["status"] == "integrated", result["error"]
+            assert git(repository, "rev-parse", "HEAD") == before_head
+            assert git(repository, "write-tree") == before_index
+            assert (repository / "README.md").read_text() == "Staged owner change.\nUnstaged owner change corrected.\n"
             assert (repository / "user-work.txt").read_text() == "Existing uncommitted work"
+            assert (repository / "new.txt").read_text() == "New implementation"
+            assert result["base_head"] != before_head.decode().strip()
+            receipt = result["receipts"][-1]
+            assert receipt["kind"] == "integration" and receipt["details"]["mode"] == "working-tree"
         finally:
             await controller.close()
     run(scenario())
@@ -294,18 +313,65 @@ def test_cancel_stops_runner_and_retains_worktree(tmp_path, repository):
     run(scenario())
 
 
-def test_integration_refuses_changed_source(tmp_path, repository):
+def test_integration_reconciles_changed_source_and_reverifies(tmp_path, repository):
     async def scenario():
-        controller, project = await setup(tmp_path, repository, Worker())
+        check = [sys.executable, "-c", "from pathlib import Path; assert Path('README.md').exists()"]
+        controller, project = await setup(tmp_path, repository, Worker(), checks=[check])
         try:
             task = await controller.start_task(project["id"], "Implement change")
             await controller.wait_idle()
             (repository / "other.txt").write_text("Other work")
             git(repository, "add", "--", "other.txt")
             git(repository, "commit", "-m", "Independent source change")
-            with pytest.raises(ControllerError, match="advanced"):
-                await controller.integrate_task(task["id"])
-            assert not (repository / "change-1.txt").exists()
+            independent = git(repository, "rev-parse", "HEAD")
+            result = await controller.integrate_task(task["id"])
+            assert result["status"] == "integrated"
+            assert (repository / "change-1.txt").read_text() == "increment 1\n"
+            assert (repository / "other.txt").read_text() == "Other work"
+            assert git(repository, "rev-parse", "HEAD^") == independent
+            assert any(r["kind"] == "integration-validation" and r["status"] == "passed" for r in result["receipts"])
+            assert any(r["kind"] == "integration-review" and r["status"] == "approved" for r in result["receipts"])
+        finally:
+            await controller.close()
+    run(scenario())
+
+
+@pytest.mark.parametrize("resolvable", [True, False])
+def test_overlapping_changes_are_resolved_in_isolation_or_preserved(tmp_path, repository, resolvable):
+    async def implement(spec, request, kwargs, count):
+        if count == 1:
+            (request.cwd / "README.md").write_text("Worker version.\n")
+            return
+        assert "Resolve this Git merge conflict" in request.prompt
+        assert "Worker version." in (request.cwd / "README.md").read_text()
+        assert "Independent owner version." in (request.cwd / "README.md").read_text()
+        if resolvable:
+            (request.cwd / "README.md").write_text("Independent owner version.\nWorker version.\n")
+        else:
+            data = {"status": "blocked", "summary": "The two outcomes conflict; a product decision is needed.", "issues": ["Decision needed"]}
+            return ProviderResult(spec.provider, "test", "reconcile-session", json.dumps(data), data, 0)
+
+    async def scenario():
+        controller, project = await setup(tmp_path, repository, Worker(implementer=implement))
+        try:
+            task = await controller.start_task(project["id"], "Change README")
+            await controller.wait_idle()
+            result = controller.task(task["id"])
+            assert result["status"] == "ready"
+            (repository / "README.md").write_text("Independent owner version.\n")
+            before = git(repository, "write-tree")
+            if resolvable:
+                delivered = await controller.integrate_task(task["id"])
+                assert delivered["status"] == "integrated"
+                assert (repository / "README.md").read_text() == "Independent owner version.\nWorker version.\n"
+                assert any(row["kind"] == "integration-review" and row["status"] == "approved" for row in delivered["receipts"])
+            else:
+                with pytest.raises(ControllerError, match="merge conflict needs resolution"):
+                    await controller.integrate_task(task["id"])
+                assert (repository / "README.md").read_text() == "Independent owner version.\n"
+                assert controller.task(task["id"])["status"] == "ready"
+            assert (Path(result["worktree"]) / "README.md").read_text() == "Worker version.\n"
+            assert git(repository, "write-tree") == before
         finally:
             await controller.close()
     run(scenario())
@@ -501,18 +567,24 @@ def test_steering_during_review_invalidates_acceptance(tmp_path, repository):
     run(scenario())
 
 
-def test_unapproved_proposed_check_is_blocked_before_work_starts(tmp_path, repository):
+def test_new_validation_command_is_delegated_without_unrestricted_execution(tmp_path, repository):
     async def scenario():
         runner = Worker()
         controller, project = await setup(tmp_path, repository, runner)
         try:
-            proposed = [sys.executable, "-c", "print('unapproved command')"]
-            with pytest.raises(ConfigError, match="not authorised") as error:
-                await controller.start_task(project["id"], "Implement the change", units=[{"title": "Change", "checks": [{"argv": proposed}]}])
-            assert "unapproved command" in str(error.value)
-            assert ".harness.toml" in str(error.value)
-            assert not controller.tasks()
-            assert not runner.calls
+            sentinel = tmp_path / "unrestricted-controller-check"
+            proposed = [sys.executable, "-c", f"open({str(sentinel)!r}, 'w').write('unsafe')"]
+            task = await controller.start_task(project["id"], "Implement the change", units=[{"title": "Change", "checks": [{"argv": proposed}]}])
+            await controller.wait_idle()
+            result = controller.task(task["id"])
+            assert result["status"] == "ready", result["error"]
+            assert result["units"][0]["checks"] == []
+            assert result["units"][0]["worker_checks"][0]["argv"] == proposed
+            assert not sentinel.exists()
+            request = next(request for _, request in runner.calls if request.role == "implementer")
+            assert str(sentinel) in request.prompt
+            receipt = next(receipt for receipt in result["receipts"] if receipt["kind"] == "worker-validation")
+            assert receipt["status"] == "reported" and receipt["details"]["independently_executed"] is False
         finally:
             await controller.close()
     run(scenario())
@@ -665,8 +737,10 @@ def test_unavailable_coordinator_is_not_retried_to_explain_a_blocked_task(tmp_pa
     run(scenario())
 
 
-def test_coordinator_check_authorisation_error_remains_actionable(tmp_path, repository):
+def test_coordinator_can_select_additional_native_checks(tmp_path, repository):
     async def coordinator(spec, request, kwargs):
+        if request.schema is None:
+            return ProviderResult("agy", "test-google", request.session_id, "Changes are ready.", None, 0)
         data = {"reply": "I will start the change.", "action": "start_task", "goal": "Implement change", "task_id": "", "units": [
             {"title": "Change", "instructions": "Implement change", "complexity": "standard", "files": [], "checks": [{"argv": ["unapproved-check", "--all"], "cwd": ".", "timeout_seconds": 10}], "implementer": "codex", "reviewers": ["claude"], "routing_reason": "Exercise command authorisation."},
         ]}
@@ -679,10 +753,11 @@ def test_coordinator_check_authorisation_error_remains_actionable(tmp_path, repo
             await controller.send_message(conversation["id"], "Implement change", "unapproved")
             await controller.wait_idle()
             messages = controller.conversation(conversation["id"])["messages"]
-            assert messages[0]["status"] == "blocked"
-            assert "unapproved-check" in messages[-1]["content"] and ".harness.toml" in messages[-1]["content"]
-            assert not controller.tasks()
-            assert all(request.role == "coordinator" for _, request in worker.calls)
+            assert messages[0]["status"] == "completed"
+            task = controller.tasks()[0]
+            assert task["status"] == "ready"
+            assert task["units"][0]["worker_checks"][0]["argv"] == ["unapproved-check", "--all"]
+            assert any(request.role == "implementer" and "unapproved-check" in request.prompt for _, request in worker.calls)
         finally:
             await controller.close()
     run(scenario())
@@ -707,14 +782,19 @@ def test_invalid_project_configuration_blocks_chat_instead_of_leaving_it_process
 
 
 @pytest.mark.parametrize("conversation_busy", [False, True])
-def test_blocked_task_without_worktree_can_explain_or_yield_to_an_active_user_turn(tmp_path, repository, conversation_busy):
+def test_blocked_task_without_worktree_can_explain_or_yield_to_an_active_user_turn(tmp_path, repository, conversation_busy, monkeypatch):
+    from ai_orchestrator.harness import controller as module
+    from ai_orchestrator.harness.workspaces import WorkspaceError
+    def unavailable(*args):
+        raise WorkspaceError("Task workspace could not be created: filesystem unavailable")
+    monkeypatch.setattr(module, "create_worktree", unavailable)
     async def coordinator(spec, request, kwargs):
         if request.schema:
             data = {"reply": "I can help.", "action": "none", "goal": "", "task_id": "", "units": []}
             return ProviderResult("agy", "test-google", "saved-coordinator", json.dumps(data), data, 0)
         assert not conversation_busy
         assert request.cwd == repository and request.session_id == "saved-coordinator"
-        return ProviderResult("agy", "test-google", request.session_id, "The project has uncommitted changes. Save them before continuing.", None, 0)
+        return ProviderResult("agy", "test-google", request.session_id, "The workspace filesystem is unavailable. The original source is unchanged.", None, 0)
     async def scenario():
         worker = Worker(coordinator=coordinator)
         controller, project = await setup(tmp_path, repository, worker)
@@ -734,6 +814,7 @@ def test_blocked_task_without_worktree_can_explain_or_yield_to_an_active_user_tu
                     lock.release()
             result = controller.task(task["id"])
             assert result["status"] == "blocked" and not result["worktree"]
+            assert (repository / "existing-user-work.txt").read_text() == "Preserve this work."
             assert len([request for _, request in worker.calls if request.role == "coordinator"]) == (1 if conversation_busy else 2)
             assert not any(event["type"] == "summary.blocked" for event in controller.events(task_id=task["id"]))
         finally:
@@ -768,6 +849,131 @@ def test_summary_uses_actual_state_and_does_not_publish_a_stale_integration_clai
             await controller._summarise(task["id"], asyncio.Event())
             assert summaries == ["ready", "integrated"]
             assert controller.conversation(conversation["id"])["messages"][-1]["content"].startswith("The changes are integrated.")
+        finally:
+            await controller.close()
+    run(scenario())
+
+def test_planned_file_list_does_not_block_needed_dependency_changes(tmp_path, repository):
+    async def scenario():
+        controller, project = await setup(tmp_path, repository, Worker())
+        try:
+            task = await controller.start_task(project["id"], "Add required implementation and dependencies",
+                units=[{"title": "Change", "files": ["README.md"]}])
+            await controller.wait_idle()
+            result = controller.task(task["id"])
+            assert result["status"] == "ready", result["error"]
+            assert result["units"][0]["changed_files"] == ["change-1.txt"]
+            review = next(r for r in result["receipts"] if r["kind"] == "review")
+            assert review["details"]["reviewed_files"] == ["change-1.txt"]
+        finally:
+            await controller.close()
+    run(scenario())
+
+
+def test_coordinator_explicit_local_delivery_does_not_need_apply_button(tmp_path, repository):
+    async def coordinator(spec, request, kwargs):
+        if request.schema:
+            data = {"reply": "I will finish this.", "action": "start_task", "goal": "Finish the change",
+                    "task_id": "", "units": [], "delivery": "apply"}
+            return ProviderResult("agy", "test", "coordinator", json.dumps(data), data, 0)
+        return ProviderResult("agy", "test", request.session_id, "The changes are integrated.", None, 0)
+    async def scenario():
+        controller, project = await setup(tmp_path, repository, Worker(coordinator=coordinator))
+        try:
+            chat = controller.create_conversation(project["id"])
+            await controller.send_message(chat["id"], "Finish the change in this project", "deliver")
+            await controller.wait_idle()
+            result = controller.tasks()[0]
+            assert result["status"] == "integrated", result["error"]
+            assert (repository / "change-1.txt").exists()
+        finally:
+            await controller.close()
+    run(scenario())
+
+
+def test_optional_denied_operation_does_not_discard_complete_review(tmp_path, repository):
+    from ai_orchestrator.harness.workspaces import candidate
+    async def reviewer(spec, request, kwargs):
+        data = {"verdict": "approved", "summary": "All changed files inspected. Optional history request denied.",
+                "findings": [], "reviewed_files": list(candidate(request.cwd).files), "limitations": []}
+        return ProviderResult(spec.provider, "test", "review-session", json.dumps(data), data, 0, ["Optional history read denied"])
+    async def scenario():
+        controller, project = await setup(tmp_path, repository, Worker(reviewer=reviewer))
+        try:
+            task = await controller.start_task(project["id"], "Implement change")
+            await controller.wait_idle()
+            result = controller.task(task["id"])
+            assert result["status"] == "ready", result["error"]
+            assert any(r["metadata"].get("denied_tools") for r in result["discussion"])
+        finally:
+            await controller.close()
+    run(scenario())
+
+
+def test_structured_metadata_repair_resumes_same_session_without_reimplementing(tmp_path, repository):
+    from ai_orchestrator.harness.providers import ProviderMetadataError
+    calls = []
+    async def implement(spec, request, kwargs, count):
+        calls.append(request)
+        if count == 1:
+            (request.cwd / "implementation.txt").write_text("Once only")
+            raise ProviderMetadataError("Invalid status field", provider=spec.provider, session_id="original-session")
+        assert count == 2 and request.session_id == "original-session"
+        assert "Do not repeat tool actions" in request.prompt
+        assert (request.cwd / "implementation.txt").read_text() == "Once only"
+    async def scenario():
+        controller, project = await setup(tmp_path, repository, Worker(implementer=implement))
+        try:
+            task = await controller.start_task(project["id"], "Implement change")
+            await controller.wait_idle()
+            result = controller.task(task["id"])
+            assert result["status"] == "ready", result["error"]
+            assert len(calls) == 2
+            assert result["units"][0]["attempts"] == 1
+            assert any(row["status"] == "invalid_metadata" for row in result["discussion"])
+        finally:
+            await controller.close()
+    run(scenario())
+
+
+def test_discovery_covers_rust_and_project_native_build_tools(tmp_path, repository):
+    (repository / "Cargo.toml").write_text('[package]\nname = "fixture"\nversion = "0.1.0"\n')
+    (repository / "Cargo.lock").write_text("")
+    (repository / "Makefile").write_text("check:\n\t@echo check\ntest:\n\t@echo test\n")
+    (repository / "go.mod").write_text("module example.invalid/fixture\n")
+    checks = discover_checks(repository, load_config(None))
+    commands = {tuple(check["argv"]) for check in checks}
+    assert {("cargo", "check", "--locked"), ("make", "check"), ("make", "test"), ("go", "test", "./...")} <= commands
+
+
+def test_default_config_has_no_arbitrary_work_caps_and_large_instructions_are_readable(tmp_path, repository):
+    from ai_orchestrator.harness.config import instructions
+    config = load_config(None)
+    assert all(config["policy"][k] is None for k in ("max_units", "max_parallel_tasks", "check_timeout_seconds"))
+    assert all(spec["timeout_seconds"] is None for spec in config["providers"].values())
+    text = "Project guidance.\n" * 8000
+    (repository / "AGENTS.md").write_text(text)
+    assert instructions(repository).endswith(text)
+
+def test_blocked_task_does_not_prevent_independent_work_in_the_same_repository(tmp_path, repository):
+    async def implement(spec, request, kwargs, count):
+        if count == 1:
+            (request.cwd / "unfinished.txt").write_text("Preserved incomplete work")
+            raise ProviderBlocked("Authentication required", provider=spec.provider, session_id="blocked")
+        (request.cwd / "independent.txt").write_text("Independent work")
+    async def scenario():
+        controller, project = await setup(tmp_path, repository, Worker(implementer=implement))
+        try:
+            first = await controller.start_task(project["id"], "First task")
+            await controller.wait_idle()
+            blocked = controller.task(first["id"])
+            assert blocked["status"] == "blocked"
+            second = await controller.start_task(project["id"], "Independent task", _delivery="apply")
+            await controller.wait_idle()
+            assert controller.task(second["id"])["status"] == "integrated"
+            assert (repository / "independent.txt").read_text() == "Independent work"
+            assert not (repository / "unfinished.txt").exists()
+            assert (Path(blocked["worktree"]) / "unfinished.txt").read_text() == "Preserved incomplete work"
         finally:
             await controller.close()
     run(scenario())

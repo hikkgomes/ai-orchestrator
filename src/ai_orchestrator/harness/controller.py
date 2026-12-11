@@ -18,13 +18,13 @@ from typing import Any, Callable
 import jsonschema
 from filelock import FileLock, Timeout as LockTimeout
 
-from .config import ConfigError, authorised_check, discover_checks, instructions, load_config
+from .config import ConfigError, authorised_check, discover_checks, instructions, load_config, validate_check
 from .chat_settings import conversation_options, effective_config, human_title, model_options, unit_profiles, validate_settings
 from .knowledge import Knowledge
 from .model_catalogue import ModelCatalogue
 from .routing import select_route
 from .store import Store, encode, identifier, now
-from .workspaces import Candidate, WorkspaceError, assert_unchanged, candidate, commit, create_worktree, diff, ensure_clean, git, resolve_project, validate_scope
+from .workspaces import Candidate, WorkspaceError, apply_working_changes, assert_unchanged, candidate, commit, create_worktree, diff, ensure_clean, git, reconcile_tree, resolve_project, snapshot_commit
 
 
 class ControllerError(RuntimeError):
@@ -91,7 +91,7 @@ UNIT_SCHEMA = {
         }},
         "checks": {"type": "array", "items": {
             "type": "object", "additionalProperties": False,
-            "properties": {"argv": {"type": "array", "minItems": 1, "items": {"type": "string"}}, "cwd": {"type": "string"}, "timeout_seconds": {"type": "integer", "minimum": 1}},
+            "properties": {"argv": {"type": "array", "minItems": 1, "items": {"type": "string"}}, "cwd": {"type": "string"}, "timeout_seconds": {"type": ["integer", "null"], "minimum": 1}},
             "required": ["argv", "cwd", "timeout_seconds"],
         }},
     }, "required": ["title", "instructions", "complexity", "files", "checks", "implementer", "reviewers", "routing_reason"],
@@ -103,6 +103,7 @@ COORDINATOR_SCHEMA = {
         "action": {"type": "string", "enum": ["none", "start_task", "steer_task", "cancel_task", "resume_task"]},
         "goal": {"type": "string"}, "task_id": {"type": "string"},
         "units": {"type": "array", "items": UNIT_SCHEMA},
+        "delivery": {"type": "string", "enum": ["apply", "ready"], "description": "Apply verified local changes for ordinary authorised implementation. Use ready when the user requests a separate branch, review before applying, or no integration."},
     }, "required": ["reply", "action", "goal", "task_id", "units"],
 }
 
@@ -217,7 +218,7 @@ class Controller:
         self._cancel: dict[str, asyncio.Event] = {}
         self._conversation_locks: dict[str, asyncio.Lock] = {}
         self._project_creation_locks: dict[str, asyncio.Lock] = {}
-        self._slots = asyncio.Semaphore(self.config["policy"]["max_parallel_tasks"])
+        self._slots = asyncio.Semaphore(self.config["policy"]["max_parallel_tasks"]) if self.config["policy"]["max_parallel_tasks"] is not None else None
         self._running_tasks: set[str] = set()
         self._active_calls: dict[str, dict] = {}
         self._retry_handles: dict[str, asyncio.TimerHandle] = {}
@@ -496,7 +497,7 @@ class Controller:
         self._need_started()
         self._conversation_record(conversation_id)
         with self.store.transaction():
-            latest = self.store.one("SELECT id,status FROM messages WHERE conversation_id=? AND role='user' ORDER BY id DESC LIMIT 1", (conversation_id,))
+            latest = self.store.one("SELECT id,status,execution_json FROM messages WHERE conversation_id=? AND role='user' ORDER BY id DESC LIMIT 1", (conversation_id,))
             if not latest or latest["id"] != message_id:
                 raise ControllerError("Only the latest message in this chat can be retried.")
             if latest["status"] in {"queued", "processing"}:
@@ -505,7 +506,8 @@ class Controller:
                 raise ControllerError("This message is no longer waiting on a permission blocker.")
             if f"message:{message_id}" in self._jobs:
                 raise ControllerError("The previous invocation is still closing. Retry after it stops.")
-            self.store.execute("UPDATE messages SET status='queued',pending_action_json=NULL WHERE id=?", (message_id,))
+            execution = latest.get("execution") or {}
+            self.store.execute("UPDATE messages SET status='queued',pending_action_json=NULL,execution_json=? WHERE id=?", (encode(execution) if execution.get("policy_revision") == 2 else None, message_id))
             self.store.event("conversation.retried", conversation_id=conversation_id, data={"message_id": message_id})
         self._schedule_message(message_id, conversation_id)
         return {"conversation_id": conversation_id, "message_id": message_id, "status": "queued"}
@@ -722,8 +724,11 @@ class Controller:
         default_checks = discover_checks(project, config)
         if not units:
             units = [{"title": goal.splitlines()[0][:140], "instructions": goal, "complexity": "standard"}]
-        if not isinstance(units, list) or not 1 <= len(units) <= config["policy"]["max_units"]:
-            raise ControllerError("Supply a bounded list of coherent implementation increments.")
+        limit = config["policy"].get("max_units")
+        if not isinstance(units, list) or not units:
+            raise ControllerError("Supply coherent implementation increments.")
+        if limit is not None and len(units) > limit:
+            raise ControllerError(f"This project explicitly limits tasks to {limit} increments.")
         results = []
         for value in units:
             if not isinstance(value, dict):
@@ -738,9 +743,23 @@ class Controller:
             files = value.get("files", [])
             if not isinstance(files, list) or not all(isinstance(p, str) and p and not Path(p).is_absolute() and ".." not in Path(p).parts and ".git" not in Path(p).parts for p in files):
                 raise ControllerError("Increment file scopes must be repository-relative paths.")
-            checks = list(default_checks)
+            # Configured owner checks are mandatory. Discovery helps the
+            # coordinator choose appropriate checks, not force every possible
+            # test suite for a trivial change. Direct callers without a check
+            # selection retain the discovered defaults.
+            checks = list(config["validation"]["checks"] if "checks" in value else default_checks)
+            worker_checks = []
             for check in value.get("checks", []):
-                checked = authorised_check(check, default_checks, config["policy"]["check_timeout_seconds"])
+                requested = validate_check(check, config["policy"]["check_timeout_seconds"])
+                try:
+                    checked = authorised_check(requested, default_checks, config["policy"]["check_timeout_seconds"])
+                except ConfigError:
+                    # An unfamiliar command belongs in the native agent's
+                    # permission-controlled tool session, not an unrestricted
+                    # controller subprocess. It is not a reason to block work.
+                    if requested not in worker_checks:
+                        worker_checks.append(requested)
+                    continue
                 if checked not in checks:
                     checks.append(checked)
             chat_route = config.get("conversation_settings", {}).get("settings", {}).get("routing", {})
@@ -748,10 +767,10 @@ class Controller:
                 value = {**value, "implementer": chat_route["implementer"], "reviewers": chat_route["reviewers"], "routing_reason": "Used this conversation's manual author and independent reviewer choices, with any additional owner-required review."}
             route = select_route(value, config, knowledge)
             route["provider_profiles"] = unit_profiles(value, config, list(dict.fromkeys(filter(None, [route["planner"], route["implementer"], *route["required_reviewers"]]))))
-            results.append({"title": title.strip(), "instructions": detail, "complexity": complexity, "files": files, "checks": checks, **route, "mandated_reviewers": list(value.get("required_reviewers", [])), "review_generation": identifier() if route["independent_review"] else 0, "status": "pending", "attempts": 0, "attempt_limit": None, "feedback": ""})
+            results.append({"title": title.strip(), "instructions": detail, "complexity": complexity, "files": files, "checks": checks, "worker_checks": worker_checks, **route, "mandated_reviewers": list(value.get("required_reviewers", [])), "review_generation": identifier() if route["independent_review"] else 0, "status": "pending", "attempts": 0, "attempt_limit": None, "feedback": ""})
         return results
 
-    async def start_task(self, project_id: str, goal: str, units: list[dict] | None = None, conversation_id: str | None = None, request_id: str | None = None, *, _routing_snapshot: dict | None = None, _config_snapshot: dict | None = None, _source_message_id: int | None = None) -> dict:
+    async def start_task(self, project_id: str, goal: str, units: list[dict] | None = None, conversation_id: str | None = None, request_id: str | None = None, *, _routing_snapshot: dict | None = None, _config_snapshot: dict | None = None, _source_message_id: int | None = None, _delivery: str = "ready") -> dict:
         self._need_started()
         project = self._project(project_id)
         if not isinstance(goal, str) or not goal.strip():
@@ -760,6 +779,8 @@ class Controller:
             raise ControllerError("Conversation belongs to a different project.")
         request = request_id or identifier()
         payload = {"goal": goal.strip(), "units": units, "conversation_id": conversation_id}
+        if _delivery == "apply":
+            payload["delivery"] = "apply"
         source_message = {"content": goal, "attachments": []}
         if _source_message_id is not None:
             source_message = self.store.one("SELECT id,content,attachments_json FROM messages WHERE id=? AND conversation_id=? AND role='user'", (_source_message_id, conversation_id))
@@ -778,7 +799,7 @@ class Controller:
             config = effective_config(config, self._settings_snapshot(self._conversation_record(conversation_id)))
         knowledge = _routing_snapshot or self.knowledge.read()
         normalised = self._units(units, goal, Path(project["path"]), config, knowledge)
-        routing = {"mode": "adaptive", "knowledge_revision": knowledge["revision"], "preferences": knowledge["preferences"], **config["routing"], "source_message": copy.deepcopy(source_message)}
+        routing = {"mode": "adaptive", "knowledge_revision": knowledge["revision"], "preferences": knowledge["preferences"], **config["routing"], "source_message": copy.deepcopy(source_message), "delivery": _delivery}
         if config.get("conversation_settings"):
             routing["conversation_settings_revision"] = config["conversation_settings"]["revision"]
             if config["conversation_settings"]["settings"]["routing"]["mode"] == "manual":
@@ -789,9 +810,9 @@ class Controller:
                 if previous.get("payload") != payload:
                     raise ControllerError("This request_id already identifies a different task request.")
                 return self.task(previous["result_id"])
-            busy = self.store.one("SELECT t.id FROM tasks t JOIN projects p ON t.project_id=p.id WHERE p.common_dir=? AND t.status IN ('queued','planning','discussing','implementing','validating','reviewing','waiting_for_quota','waiting_for_approval','blocked','interrupted','cancelling') LIMIT 1", (project["common_dir"],))
+            busy = self.store.one("SELECT t.id FROM tasks t JOIN projects p ON t.project_id=p.id WHERE p.common_dir=? AND (t.status IN ('queued','planning','discussing','implementing','validating','reviewing','cancelling') OR (t.status='waiting_for_approval' AND json_extract(t.pending_action_json,'$.live')=1)) LIMIT 1", (project["common_dir"],))
             if busy:
-                raise BusyProject(f"Task {busy['id']} already owns this repository. Steer or resume that task, or cancel it before starting another.")
+                raise BusyProject(f"Task {busy['id']} is currently working in this repository. Steer it, or let its current work finish before starting another task.")
             task_id = identifier()
             timestamp = now()
             self.store.execute("INSERT INTO tasks(id,project_id,conversation_id,goal,status,units_json,config_json,routing_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)", (task_id, project_id, conversation_id, goal.strip(), "queued", encode(normalised), encode(config), encode(routing), timestamp, timestamp))
@@ -876,7 +897,7 @@ class Controller:
         if task["status"] not in resumable:
             raise ControllerError("Only blocked, interrupted or cancelled tasks can be resumed.")
         project = self._project(task["project_id"])
-        busy = self.store.one("SELECT t.id FROM tasks t JOIN projects p ON t.project_id=p.id WHERE p.common_dir=? AND t.id<>? AND t.status IN ('queued','planning','discussing','implementing','validating','reviewing','waiting_for_quota','waiting_for_approval','blocked','interrupted','cancelling') LIMIT 1", (project["common_dir"], task_id))
+        busy = self.store.one("SELECT t.id FROM tasks t JOIN projects p ON t.project_id=p.id WHERE p.common_dir=? AND t.id<>? AND (t.status IN ('queued','planning','discussing','implementing','validating','reviewing','cancelling') OR (t.status='waiting_for_approval' AND json_extract(t.pending_action_json,'$.live')=1)) LIMIT 1", (project["common_dir"], task_id))
         if busy:
             raise BusyProject(f"Task {busy['id']} owns this repository.")
         if not running:
@@ -905,7 +926,8 @@ class Controller:
         return self.task(task_id)
 
     async def integrate_task(self, task_id: str) -> dict:
-        """Fast-forward the unchanged source branch, preserving every reviewed commit."""
+        """Deliver accepted changes while preserving existing source edits and staging."""
+        from .providers import ProviderError
         self._need_started()
         task = self._task(task_id)
         if task["status"] == "integrated":
@@ -920,7 +942,6 @@ class Controller:
         except LockTimeout as error:
             raise BusyProject("Another integration owns this repository.") from error
         try:
-            ensure_clean(source)
             ensure_clean(worktree)
             if not task["source_branch"] or git(source, "symbolic-ref", "--quiet", "--short", "HEAD").decode().strip() != task["source_branch"]:
                 raise ControllerError("The source checkout is no longer on the recorded branch.")
@@ -934,9 +955,9 @@ class Controller:
             actual_commits = git(worktree, "rev-list", "--reverse", task["base_head"] + "..HEAD").decode().splitlines()
             if actual_commits != expected_commits:
                 raise ControllerError("The task branch contains commits without recorded increment acceptance.")
-            source_head = git(source, "rev-parse", "HEAD").decode().strip()
-            if source_head not in {task["base_head"], head}:
-                raise ControllerError("The source branch advanced while this task ran. Integrate its changes and obtain fresh review before retrying; no merge was attempted.")
+            source_state = candidate(source)
+            source_clean = not git(source, "status", "--porcelain", "--untracked-files=normal").strip()
+            baseline_tree = git(source, "rev-parse", task["base_head"] + "^{tree}").decode().strip()
             for index, unit in enumerate(task["units"]):
                 receipts = self.store.all("SELECT * FROM receipts WHERE task_id=? AND unit_index=? AND fingerprint=?", (task_id, index, unit["fingerprint"]))
                 for reviewer in unit["required_reviewers"]:
@@ -945,15 +966,124 @@ class Controller:
                 for check in unit["checks"]:
                     if not any(r["kind"] == "validation" and r["status"] == "passed" and all(r["details"].get(key) == value for key, value in check.items()) for r in receipts):
                         raise ControllerError(f"Increment {index + 1} lacks a passing required validation receipt.")
-            if source_head != head:
+            accepted = head
+            mode = "fast-forward"
+            original_source = task.get("source_head") or task["base_head"]
+            if source_state.fingerprint == final["fingerprint"]:
+                mode = "already-applied"
+            elif source_clean and source_state.head == original_source == task["base_head"]:
+                assert_unchanged(source, source_state)
                 git(source, "merge", "--ff-only", "--", task["branch"])
-            if git(source, "rev-parse", "HEAD").decode().strip() != head:
-                raise ControllerError("Integration did not reach the accepted commit.")
-            self.store.receipt(task_id, len(task["units"]) - 1, "integration", "completed", fingerprint=final["fingerprint"], details={"branch": task["source_branch"], "commit": head, "mode": "fast-forward", "pushed": False})
+            else:
+                # The working tree may contain the user's pre-existing edits
+                # or independent changes made during the task.
+                if source_state.fingerprint != baseline_tree or (source_clean and source_state.head != task["base_head"]):
+                    accepted = await self._reconcile_integration(task, source, source_state, head)
+                if source_clean:
+                    # Reconciliation has a parent at the current source HEAD.
+                    # A clean source can retain a normal verified Git commit.
+                    assert_unchanged(source, source_state)
+                    git(source, "merge", "--ff-only", "--", accepted)
+                    mode = "reconciled-fast-forward"
+                else:
+                    # Do not silently include unrelated staged/unstaged files
+                    # in an owner's commit. Keep their index exactly as it was.
+                    apply_working_changes(source, source_state, accepted)
+                    mode = "working-tree"
+            accepted_tree = git(source, "rev-parse", accepted + "^{tree}").decode().strip()
+            if candidate(source).fingerprint != accepted_tree:
+                raise ControllerError("Integration did not reach the accepted tree. The task branch is preserved.")
+            self.store.receipt(task_id, len(task["units"]) - 1, "integration", "completed",
+                               fingerprint=accepted_tree, details={"branch": task["source_branch"],
+                               "commit": accepted, "mode": mode, "pushed": False,
+                               "source_head": git(source, "rev-parse", "HEAD").decode().strip()})
             self._state(task_id, "integrated")
             return self.task(task_id)
+        except (ControllerError, WorkspaceError, ProviderError) as error:
+            self.store.update_task(task_id, pending_action=None)
+            self._state(task_id, "ready", str(error))
+            raise
         finally:
             integration_lock.release()
+
+    async def _reconcile_integration(self, task: dict, source: Path, state: Candidate, target: str) -> str:
+        """Verify a reconciled candidate before modifying the source checkout."""
+        from .providers import ProviderRequest
+        merged, conflicts = reconcile_tree(source, task["base_head"], state, target)
+        baseline = snapshot_commit(source, state.fingerprint, state.head)
+        if not conflicts and merged == state.fingerprint:
+            return baseline
+        # Work in a fresh, isolated checkout and retain it if verification
+        # fails. The original task branch remains available in either case.
+        root = self.data_dir / "worktrees" / (task["id"] + "-reconcile-" + identifier()[:8])
+        git(source, "worktree", "add", "--detach", str(root), baseline)
+        git(root, "read-tree", "-m", "-u", baseline, merged)
+        cancel = self._cancel.get(task["id"]) or asyncio.Event()
+        if conflicts:
+            unit = task["units"][-1]
+            provider = unit.get("implementer", task["config"]["roles"]["implementer"])
+            worker_config = self._worker_config(task["config"], unit, provider)
+            reply = await self._invoke(provider, worker_config, ProviderRequest(
+                prompt="Resolve this Git merge conflict in the isolated checkout. Preserve both the independent source changes and the requested task outcome. "
+                       "Use the actual base, current source and completed task to resolve conflicts. Do not commit or change the source checkout. "
+                       "If the requirements genuinely conflict, explain the decision needed rather than discard either side.\n\n"
+                       + task["goal"] + "\n\nBase: " + task["base_head"] + "\nCurrent source: " + baseline +
+                       "\nCompleted task: " + target + "\n\n" + conflicts,
+                cwd=root, role="implementer", schema=IMPLEMENTATION_SCHEMA,
+                allow_subagents=unit.get("allow_subagents", False)),
+                cancel, task_id=task["id"], conversation_id=task["conversation_id"],
+                session_key="integration-implementation:" + provider)
+            self.store.receipt(task["id"], len(task["units"]) - 1, "integration-implementation", reply.data["status"],
+                               provider=provider, details={"reply": _reply(reply), "worktree": str(root)})
+            if reply.data["status"] != "complete" or git(root, "rev-parse", "HEAD").decode().strip() != baseline:
+                raise ControllerError("The merge conflict needs resolution; source and both versions are preserved in the task and reconciliation worktrees. " + _reply(reply))
+            # Git checks the entire actual candidate for unresolved conflict markers.
+            try:
+                git(root, "diff", "--check", "HEAD", "--")
+            except WorkspaceError as error:
+                if "leftover conflict marker" in str(error):
+                    raise ControllerError("The reconciliation still contains unresolved conflict markers. Both versions are preserved.") from error
+        expected = candidate(root)
+        checks = []
+        reviewers = {}
+        for unit in task["units"]:
+            for check in unit["checks"]:
+                if check not in checks:
+                    checks.append(check)
+            for reviewer in unit["required_reviewers"]:
+                reviewers[reviewer] = unit
+        index = len(task["units"]) - 1
+        self.store.event("integration.reconciling", task_id=task["id"], data={"worktree": str(root), "source_head": state.head})
+        for check in checks:
+            outcome = await self._check(task["id"], index, root, check, cancel)
+            self.store.receipt(task["id"], index, "integration-validation", "passed" if outcome["exit_code"] == 0 else "failed",
+                               fingerprint=expected.fingerprint, details=outcome)
+            assert_unchanged(root, expected)
+            if outcome["exit_code"]:
+                raise ControllerError("The reconciled changes failed validation. The source and reconciliation worktree are preserved: " + encode(outcome)[:2000])
+        for reviewer, unit in reviewers.items():
+            config = self._worker_config(task["config"], unit, reviewer)
+            reply = await self._invoke(reviewer, config, ProviderRequest(
+                prompt="Review this reconciliation of the completed task with independent source changes. "
+                       "Preserve the original source edits and the requested outcome. Inspect every changed file.\n\n"
+                       + task["goal"] + "\n\nChanged files: " + encode(expected.files),
+                cwd=root, role="reviewer", schema=REVIEW_SCHEMA),
+                cancel, task_id=task["id"], conversation_id=task["conversation_id"],
+                session_key="integration-review:" + reviewer)
+            review = reply.data
+            missing = set(expected.files) - set(review["reviewed_files"])
+            accepted = review["verdict"] == "approved" and not review["findings"] and not review["limitations"] and not missing
+            self.store.receipt(task["id"], index, "integration-review", "approved" if accepted else "blocked",
+                               provider=reviewer, fingerprint=expected.fingerprint, details={**review, "missing_files": sorted(missing)})
+            assert_unchanged(root, expected)
+            if not accepted:
+                raise ControllerError("The reconciliation needs further work. Both source and reconciliation worktree are preserved: " + _reply(reply))
+        revision = commit(root, expected, "Reconcile verified task with current source")
+        # A local ref keeps the independently verified reconciliation reachable.
+        git(root, "branch", "harness/reconcile-" + root.name.rsplit("-", 1)[-1], revision)
+        git(source, "worktree", "remove", str(root))
+        assert_unchanged(source, state)
+        return revision
 
     @staticmethod
     def _worker_config(config: dict, unit: dict, provider: str) -> dict:
@@ -1028,10 +1158,12 @@ class Controller:
         return self.store.one("SELECT * FROM approvals WHERE id=?", (approval_id,))
 
     async def _invoke(self, provider: str, config: dict, request, cancel: asyncio.Event, *, task_id: str | None = None, conversation_id: str | None = None, session_key: str | None = None):
-        from .providers import ProviderSpec, invoke
+        from .providers import ProviderMetadataError, ProviderSpec, invoke
         spec = ProviderSpec(provider=provider, **config["providers"][provider])
         callback = self.runner or invoke
-        if provider == "claude" and request.role == "implementer":
+        if task_id and request.role in {"planner", "reviewer"}:
+            request = replace(request, isolated_workspace=True)
+        if provider == "claude" and task_id:
             request = replace(request, interactive_permissions=True)
         if task_id and request.role != "coordinator" and not request.session_id:
             source = (self._task(task_id).get("routing") or {}).get("source_message")
@@ -1067,7 +1199,24 @@ class Controller:
                 async def approve(permission):
                     return await self._request_approval(provider, request.role, permission, task_id=task_id, conversation_id=conversation_id)
                 callbacks["on_permission"] = approve
-            result = await callback(spec, request, **callbacks)
+            try:
+                result = await callback(spec, request, **callbacks)
+            except ProviderMetadataError as error:
+                if not error.session_id or cancel.is_set():
+                    raise
+                # Repair transport metadata in the same native conversation,
+                # without asking the worker to repeat completed tool actions.
+                self.store.worker_message(provider, request.role, "received", str(error),
+                                          task_id=task_id, conversation_id=conversation_id,
+                                          unit_index=current_unit, session_id=error.session_id,
+                                          model=spec.model, status="invalid_metadata",
+                                          metadata={"denied_tools": error.denied_tools})
+                correction = "Your previous response did not match the required result format: " + str(error) + "\nReturn the corrected structured result for the work already performed. Do not repeat tool actions or change files just to repair this metadata."
+                self.store.worker_message(provider, request.role, "sent", correction,
+                                          task_id=task_id, conversation_id=conversation_id,
+                                          unit_index=current_unit, session_id=error.session_id,
+                                          model=spec.model, status="sent")
+                result = await callback(spec, replace(request, prompt=correction, session_id=error.session_id), **callbacks)
         except BaseException as error:
             if not getattr(error, "provider", None):
                 error.provider = provider
@@ -1078,8 +1227,13 @@ class Controller:
             raise
         finally:
             self._active_calls.pop(call_id, None)
-        self.store.worker_message(provider, request.role, "received", _reply(result), task_id=task_id, conversation_id=conversation_id, unit_index=current_unit, session_id=result.session_id, model=result.model, metadata={key: value for key, value in (result.data or {}).items() if key not in {"message", "summary", "reply"}})
-        if result.provider != provider or result.exit_code != 0 or result.denied_tools:
+        self.store.worker_message(provider, request.role, "received", _reply(result), task_id=task_id, conversation_id=conversation_id, unit_index=current_unit, session_id=result.session_id, model=result.model, metadata={**{key: value for key, value in (result.data or {}).items() if key not in {"message", "summary", "reply"}}, "denied_tools": result.denied_tools})
+        denied_required = bool(result.denied_tools) and (
+            not request.schema or not isinstance(result.data, dict) or result.data.get("status") == "blocked" or
+            result.data.get("verdict") == "blocked" or bool(result.data.get("limitations")) or
+            (request.role == "reviewer" and result.data.get("verdict") == "approved" and
+             not set(candidate(request.cwd).files) <= set(result.data.get("reviewed_files") or [])))
+        if result.provider != provider or result.exit_code != 0 or denied_required:
             error = ControllerError("Provider did not complete its assigned role: " + ", ".join(result.denied_tools or [f"provider {result.provider}, exit {result.exit_code}"]))
             error.session_id = result.session_id
             error.provider = provider
@@ -1130,8 +1284,8 @@ class Controller:
                     "Planning and review may be omitted for suitable work. Explicit session/message choices win. "
                     "A planner also reviews in its original conversation unless independent_review is justified. "
                     "Preserve the complete request in goal and worker instructions. Enable native subagents only when useful. "
-                    "For a running task, steer it. Do not claim unexecuted actions. "
-                    "Use only listed model IDs/efforts and approved check commands. Prefer available clients; the same model through another subscribed client is an option if its strengths and required tools are preserved. Quality takes priority over quota, then speed. "
+                    "For normal authorised implementation, choose delivery=apply to apply verified local changes automatically; choose ready if the user requests a separate branch or review before applying. Do not push or deploy without authorisation. For a running task, steer it. Do not claim unexecuted actions. "
+                    "Use listed model IDs/efforts. Select checks appropriate to this task; configured checks remain mandatory, discovered commands are suggestions. Propose additional checks when useful; workers can run them through their normal native tool permissions. Prefer available clients; the same model through another subscribed client is an option if its strengths and required tools are preserved. Quality takes priority over quota, then speed. "
                     "Do not edit files or invoke workers yourself. Your coordinator role is read-only. Use permitted inspection tools only; do not invoke arbitrary commands or unsandboxed tools. Respect every access denial: never try to reach the denied resource through another command, tool or provider. If optional inspection is denied, leave it out; if access is essential, identify the exact operation, target and permission needed. With no project, discuss/research and ask for a project only when implementation needs one.\n\n"
                     + config["instructions"]["communication"] + "\n\nContext:\n" + encode(context)
                 )
@@ -1143,7 +1297,7 @@ class Controller:
                 if execution:
                     prompt = execution["prompt"]
                 else:
-                    execution = {"config": config, "knowledge": knowledge, "prompt": prompt}
+                    execution = {"config": config, "knowledge": knowledge, "prompt": prompt, "policy_revision": 2}
                     self.store.execute("UPDATE messages SET execution_json=? WHERE id=?", (encode(execution), message_id))
                 result = await self._invoke(conversation["provider"], config, ProviderRequest(prompt=prompt, cwd=root, role="coordinator", session_id=conversation["session_id"], schema=COORDINATOR_SCHEMA), cancel, conversation_id=conversation_id)
                 if result.session_id:
@@ -1154,7 +1308,7 @@ class Controller:
                 if action == "start_task":
                     if not project:
                         raise ControllerError("Choose a project folder before starting implementation. Your conversation is saved.")
-                    action_result = await self.start_task(project["id"], data["goal"], data["units"], conversation_id, f"message:{message_id}", _routing_snapshot=knowledge, _config_snapshot=config, _source_message_id=message_id)
+                    action_result = await self.start_task(project["id"], data["goal"], data["units"], conversation_id, f"message:{message_id}", _routing_snapshot=knowledge, _config_snapshot=config, _source_message_id=message_id, _delivery=data.get("delivery", "ready"))
                 elif action in {"steer_task", "cancel_task", "resume_task"}:
                     chosen = self._task(data["task_id"])
                     if not project or chosen["project_id"] != project["id"]:
@@ -1221,12 +1375,15 @@ class Controller:
 
     @contextlib.asynccontextmanager
     async def _task_slot(self, task_id: str):
-        async with self._slots:
-            self._running_tasks.add(task_id)
-            try:
-                yield
-            finally:
-                self._running_tasks.discard(task_id)
+        if self._slots is not None:
+            await self._slots.acquire()
+        self._running_tasks.add(task_id)
+        try:
+            yield
+        finally:
+            self._running_tasks.discard(task_id)
+            if self._slots is not None:
+                self._slots.release()
 
     def _save_unit(self, task_id: str, index: int, unit: dict) -> None:
         units = self._task(task_id)["units"]
@@ -1396,6 +1553,13 @@ class Controller:
         try:
             if self._task(task_id)["status"] == "waiting_for_quota":
                 await self.resume_task(task_id)
+        except BusyProject as error:
+            task = self._task(task_id)
+            if task["status"] == "waiting_for_quota":
+                retry_at, _ = self._quota_retry_time(error, task["config"]["policy"])
+                pending = dict(task.get("pending_action") or {}, retry_at=retry_at)
+                self.store.update_task(task_id, pending_action=pending)
+                self._queue_retry(task_id, retry_at)
         except Exception as error:
             self.store.event("task.retry_blocked", task_id=task_id, data={"error": str(error)})
 
@@ -1447,7 +1611,7 @@ class Controller:
         return False
 
     async def _run(self, task_id: str, cancel: asyncio.Event):
-        from .providers import ProviderRequest
+        from .providers import ProviderError, ProviderRequest
         try:
             async with self._task_slot(task_id):
                 task = self._task(task_id)
@@ -1497,6 +1661,8 @@ class Controller:
                             steering = self._steering(task_id)
                             if steering and (not session_id or unit.get("steering_version") != steering_version):
                                 prompt += "\n\nUser instructions:\n" + steering
+                            if unit.get("worker_checks"):
+                                prompt += "\n\nRun these task-specific checks with your native tools, respecting permissions and project requirements. Report the actual commands and results; fix failures within scope, and identify any checks you could not run:\n" + encode(unit["worker_checks"])
                             unit.update(attempts=attempt + 1, steering_version=steering_version)
                             self._save_unit(task_id, index, unit)
                             try:
@@ -1515,9 +1681,17 @@ class Controller:
                                 continue
                             expected = candidate(root)
                             implementation_result = result.data
+                            if unit.get("worker_checks"):
+                                self.store.receipt(task_id, index, "worker-validation", "reported",
+                                                   provider=provider, fingerprint=expected.fingerprint,
+                                                   details={"requested_checks": unit["worker_checks"], "reply": _reply(result),
+                                                            "independently_executed": False})
                             unit.update(pending_candidate={"fingerprint": expected.fingerprint, "head": expected.head, "files": expected.files}, implementation_result=implementation_result, feedback="")
                             self._save_unit(task_id, index, unit)
-                        validate_scope(expected, unit["files"])
+                        # The actual changed files are reviewed. A predicted file
+                        # list must not block a necessary in-scope dependency edit.
+                        unit["changed_files"] = list(expected.files)
+                        self._save_unit(task_id, index, unit)
                         feedbacks: list[str] = []
                         self._state(task_id, "validating")
                         if config["policy"]["require_checks"] and not unit["checks"]:
@@ -1554,7 +1728,9 @@ class Controller:
                                 # failures are not reintroduced as unresolved findings.
                                 check_rows = self.store.all("SELECT * FROM receipts WHERE task_id=? AND unit_index=? AND kind='validation' AND fingerprint=? ORDER BY id DESC", (task_id, index, expected.fingerprint))
                                 checks = [next(row for row in check_rows if row["status"] == "passed" and row["details"].get("steering_version", 0) == steering_version and all(row["details"].get(field) == value for field, value in check.items())) for check in unit["checks"]]
-                                review_prompt += "\n\nEvidence:\n" + encode({"tree": expected.fingerprint, "changed_files": expected.files, "validation": [row["details"] for row in checks]})
+                                review_prompt += "\n\nEvidence:\n" + encode({"tree": expected.fingerprint, "changed_files": expected.files, "validation": [row["details"] for row in checks], "worker_checks": unit.get("worker_checks", [])})
+                                if unit.get("worker_checks"):
+                                    review_prompt += "\nInspect the reported native checks and independently rerun the relevant permitted checks where useful. Do not treat unexecuted or unverified checks as passed."
                                 steering = self._steering(task_id)
                                 if steering:
                                     review_prompt += "\n\nUser instructions:\n" + steering
@@ -1607,6 +1783,14 @@ class Controller:
                         self.store.event("unit.completed", task_id=task_id, conversation_id=task["conversation_id"], data={"unit_index": index, "title": unit["title"], "commit": revision, "fingerprint": expected.fingerprint})
                         break
                 self._state(task_id, "ready")
+                if (task.get("routing") or {}).get("delivery") == "apply" and not cancel.is_set():
+                    try:
+                        await self.integrate_task(task_id)
+                    except (ControllerError, WorkspaceError, ProviderError) as error:
+                        # Keep completed work ready; explain the actual delivery
+                        # obstacle instead of invalidating successful work.
+                        self.store.update_task(task_id, error=str(error))
+                        self.store.event("integration.deferred", task_id=task_id, data={"error": str(error)})
             await self._summarise(task_id, cancel)
         except BaseException as error:
             from .providers import ProviderError
@@ -1637,7 +1821,12 @@ class Controller:
     def _task_notice(task: dict, stage: str | None = None) -> str:
         if task["status"] in {"ready", "integrated"}:
             notice = "The changes are integrated into the project." if task["status"] == "integrated" else "The changes are complete and saved in their task branch, ready to integrate."
-            checks = "Configured checks passed." if any(unit["checks"] for unit in task["units"]) else "No automated checks were configured."
+            delivery = next((r["details"] for r in reversed(task.get("receipts", [])) if r["kind"] == "integration"), {})
+            if delivery.get("mode") == "working-tree":
+                notice = "The verified changes are applied to your working tree. Existing staging and uncommitted work are preserved."
+            if task["status"] == "ready" and task.get("error"):
+                notice += " Integration: " + task["error"]
+            checks = "Configured checks passed." if any(unit["checks"] for unit in task["units"]) else "No controller-run automated checks were configured."
             reviews = " Required reviews passed." if any(unit["required_reviewers"] for unit in task["units"]) else ""
             pending = "; ".join(gate["name"] for gate in task.get("pending_acceptance", []))
             return notice + " " + checks + reviews + (" Still pending: " + pending + "." if pending else "")
@@ -1645,18 +1834,7 @@ class Controller:
         latest = task["receipts"][-1] if task.get("receipts") else {}
         problem = _provider_problem(detail, latest.get("provider", "")) if latest.get("status") == "blocked" and "error" in latest.get("details", {}) else None
         if not problem:
-            if "uncommitted changes" in detail:
-                problem = "The project has uncommitted changes. Commit them or select the intended clean checkout before continuing."
-            elif "no check is configured" in detail:
-                problem = "This project requires an approved validation command in .harness.toml before the work can proceed."
-            elif "configured repair limit" in detail:
-                problem = "The change still needs corrections after the configured attempts. Review the remaining findings before resuming."
-            elif stage == "reviewing":
-                problem = "The required independent review could not be completed. Resolve the review blocker before resuming."
-            elif stage == "validating":
-                problem = "The required checks could not complete successfully. Resolve the validation failure before resuming."
-            else:
-                problem = "The task could not continue. Resolve the recorded blocker before resuming."
+            problem = detail or "The task did not finish. Inspect the saved task and continue."
         return problem + " Work is saved; the task details contain the evidence."
 
     async def _summarise(self, task_id: str, cancel: asyncio.Event):

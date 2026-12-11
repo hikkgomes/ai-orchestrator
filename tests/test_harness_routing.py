@@ -51,9 +51,9 @@ class Runner:
         return ProviderResult(spec.provider, "observed-" + spec.provider, session, json.dumps(data) if data else "The work is saved.", data, 0)
 
 
-async def setup(tmp_path, runner=None, config_text=""):
+async def setup(tmp_path, runner=None, config_text="", parallel=None):
     config = tmp_path / "config.toml"
-    config.write_text('[policy]\nmax_repairs = 0\n[validation]\ndiscover = false\n' + config_text)
+    config.write_text('[policy]\nmax_repairs = 0\n' + (f'max_parallel_tasks = {parallel}\n' if parallel is not None else '') + '[validation]\ndiscover = false\n' + config_text)
     controller = Controller(tmp_path / "data", config, runner=runner or Runner())
     await controller.start()
     project = controller.register_project(str(repository(tmp_path / "project")))
@@ -234,7 +234,7 @@ def test_separate_projects_run_concurrently_and_queued_cancel_is_immediate(tmp_p
     async def scenario():
         runner = Runner()
         runner.release = asyncio.Event()
-        controller, first = await setup(tmp_path, runner)
+        controller, first = await setup(tmp_path, runner, parallel=2)
         second = controller.register_project(str(repository(tmp_path / "project-two")))
         third = controller.register_project(str(repository(tmp_path / "project-three")))
         try:

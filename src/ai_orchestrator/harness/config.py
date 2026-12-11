@@ -12,9 +12,9 @@ from typing import Any
 
 DEFAULTS: dict[str, Any] = {
     "providers": {
-        "agy": {"executable": "agy", "model": "", "effort": "high", "timeout_seconds": 3600},
-        "codex": {"executable": "codex", "model": "", "effort": "medium", "timeout_seconds": 3600},
-        "claude": {"executable": "claude", "model": "", "effort": "high", "timeout_seconds": 3600},
+        "agy": {"executable": "agy", "model": "", "effort": "high", "timeout_seconds": None},
+        "codex": {"executable": "codex", "model": "", "effort": "medium", "timeout_seconds": None},
+        "claude": {"executable": "claude", "model": "", "effort": "high", "timeout_seconds": None},
     },
     "roles": {"coordinator": "agy", "implementer": "claude", "reviewers": ["codex"]},
     # Optional owner-supplied alternatives supplement client discovery. Normal
@@ -27,12 +27,12 @@ DEFAULTS: dict[str, Any] = {
     },
     "policy": {
         "max_repairs": 3,
-        "max_parallel_tasks": 2,
+        "max_parallel_tasks": None,
         "review_simple_changes": False,
         "require_checks": False,
-        "check_timeout_seconds": 600,
+        "check_timeout_seconds": None,
         "quota_retry_seconds": 900,
-        "max_units": 40,
+        "max_units": None,
     },
     "validation": {"checks": [], "discover": True},
     "acceptance": {"gates": []},
@@ -63,7 +63,7 @@ def read_toml(path: Path) -> dict:
         raise ConfigError(f"Cannot read {path}: {error}") from error
 
 
-def validate_check(value: dict, default_timeout: int = 600) -> dict:
+def validate_check(value: dict, default_timeout: int | None = None) -> dict:
     if not isinstance(value, dict):
         raise ConfigError("Each validation check must be an object with an argv list.")
     argv = value.get("argv")
@@ -73,8 +73,8 @@ def validate_check(value: dict, default_timeout: int = 600) -> dict:
     if not isinstance(cwd, str) or Path(cwd).is_absolute() or ".." in Path(cwd).parts:
         raise ConfigError("Validation cwd must stay within the task worktree.")
     timeout = value.get("timeout_seconds", default_timeout)
-    if type(timeout) is not int or not 1 <= timeout <= 86400:
-        raise ConfigError("Validation timeout_seconds must be between 1 and 86400.")
+    if timeout is not None and (type(timeout) is not int or timeout < 1):
+        raise ConfigError("Validation timeout_seconds must be positive when explicitly configured.")
     environment = value.get("environment", "local")
     if environment != "local":
         raise ConfigError("This controller cannot certify a remote environment from a local check. Configure its explicit acceptance separately.")
@@ -99,7 +99,7 @@ def validate(config: dict) -> dict:
             raise ConfigError(f"Unsupported subscription client: {provider}.")
         if not isinstance(spec, dict) or not isinstance(spec.get("executable"), str) or not spec["executable"]:
             raise ConfigError(f"Provider {provider} needs an executable.")
-        if type(spec.get("timeout_seconds")) is not int or spec["timeout_seconds"] < 1:
+        if spec.get("timeout_seconds") is not None and (type(spec["timeout_seconds"]) is not int or spec["timeout_seconds"] < 1):
             raise ConfigError(f"Provider {provider} needs a positive timeout_seconds.")
         for field in ("model", "effort"):
             if not isinstance(spec.get(field), str) or "\0" in spec[field]:
@@ -134,10 +134,14 @@ def validate(config: dict) -> dict:
         routing[key] = list(dict.fromkeys(values))
     if any(provider not in routing["allowed_reviewers"] for provider in routing["required_reviewers"]):
         raise ConfigError("Every routing.required_reviewers provider must also be allowed to review.")
-    for key, minimum, maximum in (("max_repairs", 0, 20), ("max_parallel_tasks", 1, 16), ("max_units", 1, 200), ("check_timeout_seconds", 1, 86400), ("quota_retry_seconds", 60, 86400)):
+    for key, minimum, maximum in (("max_repairs", 0, 20), ("quota_retry_seconds", 60, 86400)):
         value = config["policy"].get(key)
         if type(value) is not int or not minimum <= value <= maximum:
             raise ConfigError(f"policy.{key} must be between {minimum} and {maximum}.")
+    for key in ("max_units", "max_parallel_tasks", "check_timeout_seconds"):
+        value = config["policy"].get(key)
+        if value is not None and (type(value) is not int or value < 1):
+            raise ConfigError(f"policy.{key} must be a positive integer when explicitly configured.")
     for key in ("review_simple_changes", "require_checks"):
         if not isinstance(config["policy"].get(key), bool):
             raise ConfigError(f"policy.{key} must be a boolean.")
@@ -192,10 +196,35 @@ def discover_checks(project: Path, config: dict, environment_root: Path | None =
         # A task worktree normally has no environment. Select the project's existing interpreter explicitly.
         executable = str(interpreter) if interpreter.is_file() else "python3"
         add_discovered(validate_check({"argv": [executable, "-m", "pytest", "-q"]}, config["policy"]["check_timeout_seconds"]))
+    # Recognise native build systems and repository-defined targets. Only
+    # inspect manifests here; never run code to discover checks.
+    commands = []
+    if (project / "Cargo.toml").is_file():
+        cargo = ["cargo", "check"]
+        if (project / "Cargo.lock").is_file():
+            cargo.append("--locked")
+        commands.append(cargo)
+    if (project / "go.mod").is_file():
+        commands.append(["go", "test", "./..."])
+    if (project / "Makefile").is_file():
+        makefile = (project / "Makefile").read_text(encoding="utf-8", errors="replace")
+        for target in ("check", "test"):
+            if re.search(r"(?m)^" + target + r"[ \t]*:(?!=)", makefile):
+                commands.append(["make", target])
+    if (project / "pom.xml").is_file():
+        commands.append(["./mvnw" if (project / "mvnw").is_file() else "mvn", "test"])
+    if (project / "gradlew").is_file() and any((project / n).is_file() for n in ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")):
+        commands.append(["./gradlew", "test"])
+    if (project / "Package.swift").is_file():
+        commands.append(["swift", "test"])
+    if any(project.glob("*.sln")) or any(project.glob("*.csproj")):
+        commands.append(["dotnet", "test"])
+    for argv in commands:
+        add_discovered(validate_check({"argv": argv}, config["policy"]["check_timeout_seconds"]))
     return checks
 
 
-def authorised_check(proposal: dict, approved: list[dict], default_timeout: int = 600) -> dict:
+def authorised_check(proposal: dict, approved: list[dict], default_timeout: int | None = None) -> dict:
     """Select an owner-approved check without accepting model-supplied overrides.
 
     This is a command trust boundary, not a filesystem sandbox. A permitted test
@@ -213,16 +242,11 @@ def authorised_check(proposal: dict, approved: list[dict], default_timeout: int 
     )
 
 
-def instructions(project: Path, limit: int = 60000) -> str:
+def instructions(project: Path) -> str:
+    """Return repository instructions without a controller-imposed length cap."""
     sections = []
-    consumed = 0
     for filename in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", ".harness.toml"):
         path = project / filename
-        if not path.is_file():
-            continue
-        text = path.read_text(encoding="utf-8", errors="replace")
-        if consumed + len(text) > limit:
-            raise ConfigError("Project instructions exceed the controller context limit; use references in the root instruction files.")
-        sections.append(f"FILE {filename}\n{text}")
-        consumed += len(text)
+        if path.is_file():
+            sections.append(f"FILE {filename}\n" + path.read_text(encoding="utf-8", errors="replace"))
     return "\n\n".join(sections)

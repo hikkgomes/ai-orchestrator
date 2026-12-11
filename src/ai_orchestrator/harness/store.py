@@ -49,7 +49,7 @@ class Store:
             id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
             conversation_id TEXT REFERENCES conversations(id), goal TEXT NOT NULL,
             status TEXT NOT NULL, units_json TEXT NOT NULL, unit_index INTEGER NOT NULL DEFAULT 0,
-            worktree TEXT, branch TEXT, source_branch TEXT, base_head TEXT, config_json TEXT NOT NULL,
+            worktree TEXT, branch TEXT, source_branch TEXT, source_head TEXT, base_head TEXT, config_json TEXT NOT NULL,
             sessions_json TEXT NOT NULL DEFAULT '{}', error TEXT,
             created_at TEXT NOT NULL, updated_at TEXT NOT NULL
         );
@@ -96,6 +96,8 @@ class Store:
         """)
         if "source_branch" not in {row[1] for row in self.connection.execute("PRAGMA table_info(tasks)")}:
             self.connection.execute("ALTER TABLE tasks ADD COLUMN source_branch TEXT")
+        if "source_head" not in {row[1] for row in self.connection.execute("PRAGMA table_info(tasks)")}:
+            self.connection.execute("ALTER TABLE tasks ADD COLUMN source_head TEXT")
         if "payload_json" not in {row[1] for row in self.connection.execute("PRAGMA table_info(requests)")}:
             self.connection.execute("ALTER TABLE requests ADD COLUMN payload_json TEXT")
         if "routing_json" not in {row[1] for row in self.connection.execute("PRAGMA table_info(tasks)")}:
@@ -197,7 +199,7 @@ class Store:
         return result.lastrowid
 
     def update_task(self, task_id, **values):
-        permitted = {"status", "units", "unit_index", "worktree", "branch", "source_branch", "base_head", "sessions", "error", "pending_action"}
+        permitted = {"status", "units", "unit_index", "worktree", "branch", "source_branch", "source_head", "base_head", "sessions", "error", "pending_action"}
         if not values.keys() <= permitted:
             raise ValueError("Invalid task update")
         columns = {}

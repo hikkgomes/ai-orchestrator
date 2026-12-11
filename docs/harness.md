@@ -2,7 +2,7 @@
 
 ## Responsibilities
 
-The Python controller owns durable state, task/worktree ownership, provider calls, validation, required reviews, bounded repair, granular commits and explicit integration. The Google coordinator reasons about the user's request and proposes structured actions. Markdown instructions remain context for judgement and style.
+The Python controller owns durable state, task/worktree ownership, provider calls, validation, required reviews, adaptive repair, granular commits and task-authorised integration. The Google coordinator reasons about the user's request and proposes structured actions. Markdown instructions remain context for judgement and style.
 
 The Codex panel calls MCP tools directly. It does not depend on GPT relaying each message. The local browser panel uses the same server and data. A remote Gemini connection can create external conversations and control the same tasks through authenticated MCP; native vendor chat histories are separate.
 
@@ -44,15 +44,15 @@ The per-user macOS service is `local.ai-orchestrator.harness`. Logs are in the d
 
 ## Work, checks and commits
 
-A task requires a clean source checkout and an existing Git commit. The controller neither stashes nor resets unrelated work. It creates a separate worktree and branch and allows only one active task for the underlying Git repository. Multiple unrelated repositories can run within the configured concurrency limit.
+A task starts from the actual selected Git working tree, including staged and unstaged changes and non-ignored untracked files. Relay creates a local baseline and isolated task worktree without stashing, resetting, staging or committing the original checkout. One actively running task owns the repository; blocked tasks keep their independent worktree without preventing unrelated work.
 
-Google divides a goal into coherent units. Each unit contains instructions, a declared scope, a complexity estimate, its agent pairing and optional selections from approved checks. Every new adaptive unit requires another provider's review, including simple units. The earlier `review_simple_changes` policy is retained for existing saved task semantics; it does not exempt new adaptive work from review.
+The coordinator divides the goal into coherent increments and chooses suitable planning, implementation, review and checks. Predicted file lists guide work rather than forbidding necessary in-scope edits. Explicit project requirements still apply, and review covers actual changed files.
 
 After implementation, the controller runs checks itself and obtains each required independent review. Receipts identify the provider, requested/observed model information available from the client, session, candidate tree and source commit. A successful exit alone is insufficient: malformed results, denied tools, incomplete review coverage or missing evidence block acceptance.
 
-Failed checks or requested changes trigger bounded repair attempts. Each accepted unit gets its own commit. Worker-created commits are rejected because only the controller owns the integration history.
+Failed checks or review findings trigger corrections and discussion while useful progress continues. Accepted increments get individual commits. Workers do not create unreviewed delivery history.
 
-**Apply changes** fast-forwards the original branch only if it is still clean and has not advanced, and if the accepted evidence still matches. It preserves the individual commits. It never pushes, deploys or silently squashes.
+Ordinary authorised implementation can integrate automatically; **Apply changes** remains for tasks explicitly kept separate. An unchanged clean source fast-forwards. Existing staged or unstaged work stays intact when applying verified changes to a dirty source. If the source changes, Relay reconciles in isolation, resolves ordinary conflicts through the implementer and re-verifies the resulting tree. Real unresolved conflicts preserve both versions. Relay never automatically publishes private task branches.
 
 ## Validation contract
 

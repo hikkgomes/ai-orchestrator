@@ -154,7 +154,7 @@ def test_readonly_profiles_restrict_writes(tmp_path: Path):
     agy, _ = build_command(ProviderSpec("agy", "agy"), request)
     assert codex[codex.index("--sandbox") + 1] == "read-only"
     assert set(claude[claude.index("--tools") + 1].split(",")) == {"Read", "Glob", "Grep", "WebSearch", "WebFetch", "Skill"}
-    assert "--strict-mcp-config" in claude
+    assert "--strict-mcp-config" not in claude and claude[claude.index("--disallowedTools") + 1] == "mcp__ai-harness__*"
     assert "write_file(*)" in json.loads(agy[agy.index("--settings") + 1])["permissions"]["deny"]
 
 
@@ -525,10 +525,10 @@ def test_agy_inspection_is_scoped_and_preserves_owner_restrictions(tmp_path, mon
     assert argv[argv.index("--mode") + 1] == "plan"
     assert permissions["ask"] == original["permissions"]["ask"]
     assert set(original["permissions"]["deny"]) < set(permissions["deny"])
-    assert "write_file(*)" in permissions["deny"] and "mcp(*)" in permissions["deny"]
+    assert "write_file(*)" in permissions["deny"] and "mcp(*)" not in permissions["deny"]
     assert "command(*)" not in permissions["deny"]
     assert {rule for rule in permissions["allow"] if not rule.startswith("command(regex:")} == {
-        "read_url(example.org)", "read_file(/approved/source)", f"read_file({project.resolve()})",
+        "read_url(example.org)", "read_file(/approved/source)", "mcp(linter/*)", f"read_file({project.resolve()})",
     }
     patterns = [rule[len("command(regex:"):-1].replace("[[:blank:]]", r"[ \t]") for rule in permissions["allow"] if rule.startswith("command(regex:")]
     def permitted(command):
@@ -560,3 +560,40 @@ for event in {events!r}:
 """)
     result = asyncio.run(invoke(ProviderSpec("agy", str(cli), timeout_seconds=5), ProviderRequest("Inspect", tmp_path, "coordinator")))
     assert result.session_id == SESSION
+
+@pytest.mark.parametrize("provider", ["codex", "claude", "agy"])
+def test_valid_structured_result_can_survive_an_optional_denial(provider, tmp_path):
+    receipt = _Receipt(ProviderSpec(provider, provider), ProviderRequest("task", tmp_path, "reviewer", schema=SCHEMA))
+    for event in result_events(provider, {"status": "complete"}):
+        receipt.add(event)
+    result = receipt.finish(0, "Optional tool: permission denied")
+    assert result.data == {"status": "complete"}
+    assert result.denied_tools
+
+
+@pytest.mark.parametrize("provider", ["codex", "claude", "agy"])
+def test_actual_required_denial_remains_a_blocker(provider, tmp_path):
+    receipt = _Receipt(ProviderSpec(provider, provider), ProviderRequest("task", tmp_path, "reviewer", schema=SCHEMA))
+    for event in result_events(provider, {"status": "blocked"}):
+        receipt.add(event)
+    with pytest.raises(ProviderBlocked, match="permission denied"):
+        receipt.finish(0, "Required tool: permission denied")
+
+
+def test_isolated_review_can_run_native_checks_without_edit_tools(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    path = tmp_path / ".gemini/antigravity-cli/settings.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"permissions": {"allow": ["command(cargo check --locked)", "mcp(linter/*)"], "deny": ["command(git push)"]}}))
+    request = ProviderRequest("Review", tmp_path, "reviewer", isolated_workspace=True)
+    codex, prompt = build_command(ProviderSpec("codex", "codex"), request)
+    assert codex[codex.index("--sandbox") + 1] == "workspace-write"
+    assert b"Run appropriate permitted checks" in prompt
+    claude, _ = build_command(ProviderSpec("claude", "claude"), request)
+    tools = claude[claude.index("--tools") + 1].split(",")
+    assert "Bash" in tools and "Write" not in tools and "Edit" not in tools
+    agy, _ = build_command(ProviderSpec("agy", "agy"), request)
+    permissions = json.loads(agy[agy.index("--settings") + 1])["permissions"]
+    assert "command(cargo check --locked)" in permissions["allow"]
+    assert "command(git push)" in permissions["deny"]
+    assert "write_file(*)" in permissions["deny"]

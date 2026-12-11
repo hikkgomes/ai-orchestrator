@@ -16,27 +16,21 @@ required_reviewers = []
 executable = "agy"
 model = "gemini-4-hydrogen-high"
 effort = "high"
-timeout_seconds = 3600
 
 [providers.codex]
 executable = "codex"
 model = "gpt-6-luna"
 effort = "max"
-timeout_seconds = 3600
 
 [providers.claude]
 executable = "claude"
 model = "opus"
 effort = "medium"
-timeout_seconds = 3600
 
 [policy]
 max_repairs = 3
-max_parallel_tasks = 2
-# New adaptive tasks always receive independent review, including simple changes.
+# Neon chooses the level of review. Add explicit time/concurrency limits only if needed.
 require_checks = false
-check_timeout_seconds = 600
-max_units = 40
 
 [validation]
 discover = true

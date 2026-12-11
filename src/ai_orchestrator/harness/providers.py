@@ -29,7 +29,7 @@ class ProviderSpec:
     executable: str
     model: str = ""
     effort: str = ""
-    timeout_seconds: int = 3600
+    timeout_seconds: int | None = None
 
 
 @dataclass(frozen=True)
@@ -42,6 +42,7 @@ class ProviderRequest:
     session_key: str | None = None
     allow_subagents: bool = False
     interactive_permissions: bool = False
+    isolated_workspace: bool = False
 
 
 @dataclass
@@ -83,6 +84,10 @@ class ProviderError(RuntimeError):
 
 class ProviderBlocked(ProviderError):
     """Authentication, quota or a denied required tool prevents completion."""
+
+
+class ProviderMetadataError(ProviderError):
+    """The native turn finished, but its control metadata needs correction."""
 
 
 class ProviderCancelled(ProviderError):
@@ -177,10 +182,12 @@ def _agy_settings(request: ProviderRequest) -> dict[str, Any]:
             # User ask/deny entries retain their native precedence. Only the
             # read-only roles' allow list is narrowed; native and implementer
             # command approvals remain untouched.
-            allows = [rule for rule in permissions.get("allow", []) if rule.startswith(("read_file(", "read_url("))]
+            allows = [rule for rule in permissions.get("allow", []) if
+                      (request.isolated_workspace and not rule.startswith("write_file(")) or
+                      rule.startswith(("read_file(", "read_url(", "mcp("))]
             allows += [f"read_file({root})", *(f"command(regex:{pattern})" for pattern in _AGY_INSPECTION_PATTERNS)]
             permissions["allow"] = list(dict.fromkeys(allows))
-            denials += ["write_file(*)", "mcp(*)"]
+            denials += ["write_file(*)"]
             settings["toolPermission"] = "strict" if native.get("toolPermission") == "strict" else "request-review"
             settings["enableTerminalSandbox"] = True
         permissions["deny"] = list(dict.fromkeys([*permissions.get("deny", []), *denials]))
@@ -195,20 +202,21 @@ def build_command(spec: ProviderSpec, request: ProviderRequest, schema_path: Pat
         raise ProviderError(f"Unsupported provider: {spec.provider}")
     if request.role not in _ROLES:
         raise ProviderError(f"Unsupported provider role: {request.role}")
-    if not spec.executable or spec.timeout_seconds <= 0:
+    if not spec.executable or (spec.timeout_seconds is not None and spec.timeout_seconds <= 0):
         raise ProviderError("A provider executable and positive timeout are required")
     if request.session_id is not None and (not request.session_id or request.session_id.startswith("-") or "\x00" in request.session_id):
         raise ProviderError("An exact non-empty session ID is required")
     readonly = request.role != "implementer"
+    isolated_review = readonly and request.isolated_workspace
     prompt = request.prompt
     if readonly:
-        prompt += "\n\nAccess: inspect files and research only. Do not edit files or run checks."
+        prompt += "\n\nInspect and research without changing implementation files. Run appropriate permitted checks; keep any build or test artefacts out of tracked source. Do not commit, push, deploy or make unauthorised external changes. Report missing evidence only when it actually prevents your assigned work."
 
     if spec.provider == "codex":
         args = [spec.executable, "--no-daemon"]
         if readonly or not request.allow_subagents:
             args += ["--disable", "multi_agent", "--disable", "multi_agent_v2"]
-        args += ["exec", "--sandbox", "read-only" if readonly else "workspace-write", "-c", 'forced_login_method="chatgpt"', "-c", 'model_provider="openai"']
+        args += ["exec", "--sandbox", "read-only" if readonly and not isolated_review else "workspace-write", "-c", 'forced_login_method="chatgpt"', "-c", 'model_provider="openai"']
         # A local plugin gets a qualified server namespace. Disable its stable
         # catalog identity for this worker only; keep all other plugins intact.
         args += ["-c", f'plugins."{_HARNESS_PLUGIN_ID}".enabled=false']
@@ -229,16 +237,15 @@ def build_command(spec: ProviderSpec, request: ProviderRequest, schema_path: Pat
         return args, prompt.encode()
 
     if spec.provider == "claude":
-        selected_tools = "Read,Glob,Grep,WebSearch,WebFetch,Skill" if readonly else "Read,Glob,Grep,Edit,Write,Bash,WebSearch,WebFetch,Skill"
+        selected_tools = ("Read,Glob,Grep,Bash,WebSearch,WebFetch,Skill" if isolated_review else
+                          "Read,Glob,Grep,WebSearch,WebFetch,Skill") if readonly else "Read,Glob,Grep,Edit,Write,Bash,WebSearch,WebFetch,Skill"
         if not readonly and request.allow_subagents:
             selected_tools += ",Agent"
-        args = [spec.executable, "--print", "--output-format", "stream-json", "--verbose", "--permission-mode", "plan" if readonly else "auto", "--tools", selected_tools, "--disallowedTools", "mcp__*" if readonly else f"mcp__{_HARNESS_MCP_NAME}__*"]
+        args = [spec.executable, "--print", "--output-format", "stream-json", "--verbose", "--permission-mode", "plan" if readonly and not isolated_review else "auto", "--tools", selected_tools, "--disallowedTools", f"mcp__{_HARNESS_MCP_NAME}__*"]
         if request.interactive_permissions:
             args += ["--input-format", "stream-json", "--permission-prompt-tool", "stdio"]
         else:
             args += ["--permission-prompts", "none"]
-        if readonly:
-            args += ["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
         if request.session_id:
             args += ["--resume", request.session_id]
         if spec.model:
@@ -258,7 +265,10 @@ def build_command(spec: ProviderSpec, request: ProviderRequest, schema_path: Pat
     args = [spec.executable, "--input-format", "stream-json", "--output-format", "stream-json", "--mode", "plan" if readonly else "auto", "--settings", json.dumps(settings, separators=(",", ":"))]
     if readonly:
         args.append("--sandbox")
-        prompt += "\n\n" + _AGY_INSPECTION_GUIDANCE
+        if isolated_review:
+            prompt += "\n\nUse native permission-approved inspection and check commands in this isolated task workspace. Do not change implementation files or circumvent denied operations."
+        else:
+            prompt += "\n\n" + _AGY_INSPECTION_GUIDANCE
     if request.session_id:
         args += ["--conversation", request.session_id]
     if spec.model:
@@ -384,7 +394,7 @@ class _Receipt:
                 self.denied.append(line[:512])
         self.denied = list(dict.fromkeys(self.denied))
         detail = dict(provider=self.spec.provider, session_id=self.session_id, exit_code=exit_code, denied_tools=self.denied, stderr=stderr, stdout=stdout or self.text, raw_events=self.events)
-        if self.denied:
+        if self.denied and (exit_code or self.errors or not self.completed or self.request.schema is None):
             raise ProviderBlocked("Required tool access was denied: " + "; ".join(self.denied)[:1800], **detail)
         if exit_code or self.errors or not self.completed:
             reason = "; ".join(self.errors) or stderr.strip()[-1800:] or "Provider exited without a successful terminal result"
@@ -397,16 +407,18 @@ class _Receipt:
                 try:
                     self.data = json.loads(self.text)
                 except (ValueError, TypeError) as exc:
-                    raise ProviderError("Codex final message is not valid structured JSON", **detail) from exc
+                    raise ProviderMetadataError("Codex final message is not valid structured JSON", **detail) from exc
             if not isinstance(self.data, dict):
-                raise ProviderError("Provider did not return the required structured output object", **detail)
+                raise ProviderMetadataError("Provider did not return the required structured output object", **detail)
             try:
                 Draft202012Validator(self.request.schema).validate(self.data)
             except ValidationError as exc:
                 path = ".".join(str(p) for p in exc.absolute_path)
-                raise ProviderError(f"Structured output failed validation at {path or '<root>'}: {exc.message}", **detail) from exc
+                raise ProviderMetadataError(f"Structured output failed validation at {path or '<root>'}: {exc.message}", **detail) from exc
         elif not self.text.strip():
             raise ProviderError("Provider completed without a response", **detail)
+        if self.denied and self.data and (self.data.get("status") == "blocked" or self.data.get("verdict") == "blocked" or self.data.get("limitations")):
+            raise ProviderBlocked("Required tool access was denied: " + "; ".join(self.denied)[:1800], **detail)
         return ProviderResult(self.spec.provider, self.model, self.session_id, self.text, self.data, exit_code, self.denied, self.events)
 
 
@@ -822,13 +834,13 @@ async def invoke(
             running = asyncio.gather(*child_tasks)
             cancelled = asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
             changed = asyncio.create_task(permission_changed.wait()) if duplex else None
-            remaining = float(spec.timeout_seconds)
+            remaining = float(spec.timeout_seconds) if spec.timeout_seconds is not None else None
             try:
                 while True:
                     waiting_for_owner = bool(permissions)
                     started = asyncio.get_running_loop().time()
-                    done, _ = await asyncio.wait([running, protocol_failure, *([cancelled] if cancelled else []), *([changed] if changed else [])], timeout=None if waiting_for_owner else max(0, remaining), return_when=asyncio.FIRST_COMPLETED)
-                    if not waiting_for_owner:
+                    done, _ = await asyncio.wait([running, protocol_failure, *([cancelled] if cancelled else []), *([changed] if changed else [])], timeout=None if waiting_for_owner or remaining is None else max(0, remaining), return_when=asyncio.FIRST_COMPLETED)
+                    if not waiting_for_owner and remaining is not None:
                         remaining -= asyncio.get_running_loop().time() - started
                     if cancelled in done:
                         raise ProviderCancelled("Provider invocation cancelled", provider=spec.provider, session_id=receipt.session_id)
