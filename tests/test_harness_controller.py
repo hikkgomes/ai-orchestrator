@@ -706,6 +706,7 @@ def test_blocked_task_keeps_diagnostics_out_of_chat_and_uses_saved_coordinator(t
             assert any("PRIVATE_DIAGNOSTIC" in r["details"].get("error", "") for r in result["receipts"])
             assert all("PRIVATE_DIAGNOSTIC" not in message["content"] for message in messages)
             assert "Claude needs you to sign in" in messages[-1]["content"]
+            assert len(messages) == 3 and messages[-1]["role"] == "assistant"
             assert len([request for _, request in worker.calls if request.role == "coordinator"]) == 2
         finally:
             await controller.close()

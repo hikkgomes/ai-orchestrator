@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 
 
 def tool_label(name: str) -> str:
@@ -97,3 +98,50 @@ def record_activity(call: dict, label: str | None, timestamp: str, model: str | 
             call["recent"].append({"label": label, "at": timestamp, "count": 1})
             # A brief visible activity summary, not a limit on worker execution.
             del call["recent"][:-5]
+
+
+# A deliberately conservative shortcut for standalone factual enquiries.
+# Compound instructions and substantive follow-ups remain conversational turns.
+_SUBJECT = r"(?:it|this(?: thing| task| work)?|the (?:current )?(?:task|work|implementation|job|process|agent|worker)|you|we|they|neon|gemini|astra|sol|sonnet|opus|fable|terra)"
+_PROGRESS_QUESTIONS = (
+    r"(?:any (?:progress|updates?)|(?:current )?(?:task )?(?:status|progress)(?: update)?|(?:a )?(?:status|progress) update)",
+    rf"how (?:is|are|has) {_SUBJECT} (?:going|doing|progressing|coming along|been doing)",
+    rf"how far along (?:is|are) {_SUBJECT}",
+    rf"what (?:is|are) {_SUBJECT} (?:actually |currently )?doing(?: right now| now)?",
+    r"what (?:exactly )?(?:is|has been) (?:being )?done(?: so far| right now| now)?",
+    r"what (?:is happening|has happened)(?: right now| so far| now)",
+    r"what (?:is|remains) (?:left|remaining)(?: to do| to be done)?",
+    r"what (?:is|are) (?:the )?(?:current )?(?:status|progress|blockers?|remaining work)(?: of (?:this|the current|the) task)?",
+    r"how much (?:work )?is left(?: to do)?",
+    rf"(?:is|are) {_SUBJECT} (?:still )?(?:running|working|going|active|stuck|blocked|paused|finished|done|complete)",
+    rf"(?:has|have|did) {_SUBJECT} (?:stop(?:ped)?|finish(?:ed)?|stall(?:ed)?|pause(?:d)?|complete(?:d)?)",
+    rf"why (?:is|are) {_SUBJECT} (?:blocked|paused|stuck)",
+    rf"why did {_SUBJECT} stop",
+)
+
+
+def progress_enquiry(message: str) -> bool:
+    """Recognise only clear status questions, never an action mixed with one."""
+    text = " ".join(message.lower().replace("’", "'").split())
+    text = re.sub(r"\b(how|what|it)'s\b", r"\1 is", text)
+    # The previously recommended explicit read-only qualifier is optional.
+    text = re.sub(r"\s+this is a read-only (?:status|progress) (?:enquiry|inquiry)\.?(?:\s+do not steer, interrupt or change the ongoing work\.?)?$", "", text)
+    text = re.sub(r"^(?:(?:hey|hi|hello|neon|gemini|relay)[,!: ]+)+", "", text)
+    text = re.sub(r"^(?:(?:can|could|would) you (?:please )?)?(?:give|show|tell) me (?:an? |the )?", "", text)
+    text = re.sub(r"^(?:please |just )+", "", text)
+    text = re.sub(r"[, ]+please[?.!]*$", "", text)
+    text = text.rstrip(" ?.!")
+    # Only the complete remaining utterance may match. Do not discard other
+    # clauses such as "and then resume it" or a user's approval.
+    return any(re.fullmatch(pattern, text) for pattern in _PROGRESS_QUESTIONS)
+
+
+def activity_age(timestamp: str, as_of: str) -> str:
+    """Describe elapsed time, not inferred CPU activity or sleep."""
+    try:
+        event = datetime.fromisoformat(timestamp).astimezone(timezone.utc)
+        minutes = max(0, int((datetime.fromisoformat(as_of) - event).total_seconds() // 60))
+    except (TypeError, ValueError):
+        return timestamp or "time not recorded"
+    elapsed = "less than a minute ago" if not minutes else f"{minutes} min ago" if minutes < 60 else f"{minutes // 60}h {minutes % 60:02d}m ago"
+    return f"{elapsed} ({event:%d %b, %H:%M} UTC)"

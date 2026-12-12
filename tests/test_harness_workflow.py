@@ -1108,3 +1108,177 @@ def test_missing_dissect_blocks_review_and_preserves_implementation(tmp_path):
         finally:
             await controller.close()
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("message", [
+    "Hey, how is this thing going?",
+    "How's it going?",
+    "Is it still running?",
+    "What exactly is being done right now?",
+    "Could you give me a progress update?",
+    "How much is left?",
+    "How is the current task progressing? This is a read-only status enquiry. Do not steer, interrupt or change the ongoing work.",
+])
+def test_clear_progress_enquiries(message):
+    from ai_orchestrator.harness.activity import progress_enquiry
+    assert progress_enquiry(message)
+
+
+@pytest.mark.parametrize("message", [
+    "How is it going? Also restart it.",
+    "Give me a progress update and then implement the other changes.",
+    "Continue the task.",
+    "Yes, use the alternative.",
+    "What happened?",
+])
+def test_progress_enquiries_never_capture_mixed_instructions(message):
+    from ai_orchestrator.harness.activity import progress_enquiry
+    assert not progress_enquiry(message)
+
+
+@pytest.mark.parametrize("phase", ["implementer", "coordinator"])
+def test_progress_enquiries_do_not_interrupt_active_calls(tmp_path, phase):
+    async def scenario():
+        entered, release = asyncio.Event(), asyncio.Event()
+        calls = []
+        async def runner(spec, request, **kwargs):
+            calls.append(request)
+            if request.role == phase and (phase == "implementer" or request.schema and "message" in request.schema["properties"]):
+                kwargs["on_event"]({"event": "step_update", "step_update": {"tool_info": {"name": "read_file"}}} if spec.provider == "agy" else {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read"}]}})
+                entered.set()
+                await release.wait()
+                assert not kwargs["cancel_event"].is_set()
+            if request.role == "planner":
+                return result(spec, request, {"status": "ready", "message": "Implement the change."})
+            if request.role == "coordinator":
+                if request.schema and "message" in request.schema["properties"]:
+                    return result(spec, request, decision())
+                if request.schema:
+                    if request.prompt.endswith("Explain the architecture"):
+                        assert '"active_calls"' in request.prompt
+                        assert "Treat last_worker_report as reported evidence" in request.prompt
+                    return result(spec, request, {"reply": "Here is the answer.", "action": "none", "goal": "", "task_id": "", "units": []})
+                return ProviderResult(spec.provider, spec.model, request.session_id or "summary", "Completed.", None, 0)
+            if request.role == "implementer":
+                (request.cwd / "change.txt").write_text("Complete.")
+                return result(spec, request, {"status": "complete", "summary": "Implemented.", "issues": []})
+            return result(spec, request, approved(request))
+        controller, project = await setup(tmp_path, runner)
+        try:
+            chat = controller.create_conversation(project["id"])
+            await controller.send_message(chat["id"], "Hello", "initial")
+            await controller.wait_idle()
+            task = await controller.start_task(project["id"], "Implement change",
+                [{"title": "Core change", "planner": "codex" if phase == "coordinator" else None,
+                  "implementer": "claude", "reviewers": ["codex"]}], conversation_id=chat["id"])
+            await asyncio.wait_for(entered.wait(), 5)
+            if phase == "coordinator":
+                assert controller._conversation_locks[chat["id"]].locked()
+            ordinary = await controller.send_message(chat["id"], "Explain the architecture", "ordinary")
+            if phase == "implementer":
+                # Wait only for the ordinary chat turn, not the held worker.
+                for _ in range(100):
+                    if controller.store.one("SELECT status FROM messages WHERE id=?", (ordinary["message_id"],))["status"] == "completed":
+                        break
+                    await asyncio.sleep(.01)
+            before = controller.task(task["id"])
+            session = controller.conversation(chat["id"])["session_id"]
+            count = len(calls)
+            response = await asyncio.wait_for(controller.send_message(chat["id"], "Hey, how is this thing going?", "status"), 1)
+            assert response["status"] == "completed"
+            messages = controller.conversation(chat["id"])["messages"]
+            assert messages[-1]["role"] == "system"
+            assert "0 of 1 increments accepted" in messages[-1]["content"]
+            assert "Core change" in messages[-1]["content"]
+            assert "Reading project files" in messages[-1]["content"]
+            assert "Last recorded activity" in messages[-1]["content"]
+            assert "Silence alone" in messages[-1]["content"]
+            assert "No work was interrupted" in messages[-1]["content"]
+            assert controller.task(task["id"]) == before
+            assert controller.conversation(chat["id"])["session_id"] == session
+            assert len(calls) == count
+            assert await controller.send_message(chat["id"], "Hey, how is this thing going?", "status") == response
+            assert controller.conversation(chat["id"])["messages"] == messages
+            release.set()
+            await controller.wait_idle()
+            assert controller.task(task["id"])["status"] == "ready"
+            assert controller.store.one("SELECT status FROM messages WHERE id=?", (ordinary["message_id"],))["status"] == "completed"
+        finally:
+            release.set()
+            await controller.close()
+    asyncio.run(scenario())
+
+
+def test_coordinator_blocker_is_published_once_without_resummarising(tmp_path):
+    explanation = "Waiting for your decision.\n\n### What is ready\n**The changes are saved.**"
+    calls = []
+    async def runner(spec, request, **kwargs):
+        calls.append(request)
+        if request.role == "implementer":
+            return result(spec, request, {"status": "discuss", "summary": "Signing is blocked.", "issues": ["Need approval."]})
+        if request.role == "coordinator" and request.schema and "message" in request.schema["properties"]:
+            return result(spec, request, decision(explanation, "ask_user"))
+        if request.role == "coordinator" and request.schema:
+            return result(spec, request, {"reply": "I'll coordinate the work.", "action": "none", "goal": "", "task_id": "", "units": []})
+        pytest.fail("A user-ready coordinator decision must not trigger a second summary call.")
+    async def scenario():
+        controller, project = await setup(tmp_path, runner)
+        try:
+            chat = controller.create_conversation(project["id"])
+            await controller.send_message(chat["id"], "Start the conversation", "initial")
+            await controller.wait_idle()
+            task = await controller.start_task(project["id"], "Implement change",
+                [{"title": "Core change", "implementer": "claude", "reviewers": []}], conversation_id=chat["id"])
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == "blocked" and saved["pending_action"]["kind"] == "input"
+            assert saved["error"] == explanation
+            messages = controller.conversation(chat["id"])["messages"]
+            assert len(messages) == 3
+            assert messages[-1]["role"] == "assistant"
+            assert messages[-1]["content"] == explanation and messages[-1]["status"] == "completed"
+            assert not any(event["type"] == "conversation.summarised" for event in controller.events(task_id=task["id"]))
+            count = len(calls)
+            await controller.send_message(chat["id"], "Why did it stop?", "progress")
+            assert controller.task(task["id"]) == saved
+            assert len(calls) == count
+            status = controller.conversation(chat["id"])["messages"][-1]
+            assert "Blocked. 0 of 1 increments accepted." in status["content"]
+            assert "Waiting for your decision." in status["content"]
+            assert "No active worker call" in status["content"]
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+def test_progress_enquiry_preserves_live_approval(tmp_path):
+    async def runner(spec, request, **kwargs):
+        if request.role == "coordinator":
+            return ProviderResult(spec.provider, spec.model, request.session_id or "summary", "Completed.", None, 0)
+        answer = await kwargs["on_permission"]({"request_id": "native-progress-test", "subtype": "can_use_tool",
+            "tool_name": "Write", "input": {"file_path": str(request.cwd / "approved.txt"), "content": "approved"}})
+        assert answer["behavior"] == "allow"
+        (request.cwd / "approved.txt").write_text("approved")
+        return result(spec, request, {"status": "complete", "summary": "Done.", "issues": []})
+    async def scenario():
+        controller, project = await setup(tmp_path, runner)
+        try:
+            chat = controller.create_conversation(project["id"])
+            task = await controller.start_task(project["id"], "Write file", [{"title": "Write file", "reviewers": []}], conversation_id=chat["id"])
+            for _ in range(100):
+                await asyncio.sleep(.01)
+                before = controller.task(task["id"])
+                if before["status"] == "waiting_for_approval":
+                    break
+            assert before["pending_action"]["live"] is True
+            response = await controller.send_message(chat["id"], "Is it still running?", "progress")
+            assert response["status"] == "completed"
+            assert controller.task(task["id"]) == before
+            message = controller.conversation(chat["id"])["messages"][-1]["content"]
+            assert "Waiting for approval" in message and "not actively implementing" in message
+            controller.resolve_approval(before["pending_action"]["id"], "allow")
+            await controller.wait_idle()
+            assert controller.task(task["id"])["status"] == "ready"
+        finally:
+            await controller.close()
+    asyncio.run(scenario())

@@ -10,6 +10,10 @@ Neon owns discovery, planning coordination, supervision and delivery. For diffic
 
 Sonnet implements agreed plans. Sol and Terra handle bounded analysis and verification; Opus and Fable advise on specific difficult problems only when justified and available within included usage. Specialists propose changes to Neon rather than independently expanding the agreed architecture or scope. Neon allocates work across available subscriptions; no new user-selectable planning modes or mandatory management hierarchy.
 
+Standalone factual progress questions in a task conversation are answered directly from the controller's recorded state, even while the coordinator's native session is busy or waiting for quota. They do not consume a model turn, steer the task, invalidate checks or change native sessions, approvals or task state. More detailed conversational questions receive the same evidence; only actual requests to change/continue work or answers to pending decisions may steer a task. Distinguish accepted increments from worker reports, open native calls from recent activity, and silence from a proven stall. Use the existing chat, not a separate user-selectable workflow.
+
+When Neon requests a decision or pause, publish its existing reply once as the assistant message. Other blockers get either one coordinator explanation or one controller fallback notice, not both. Preserve detailed diagnostics in task evidence and keep historical messages unchanged.
+
 ## Direct discussion
 
 Forward each agent's complete reply or question unchanged. Add only the next required action, such as "Implement this plan" or "Review these changes". Keep transport metadata, session identity and workflow state outside the message body. Do not repackage a reply as a coordinator's summary.
