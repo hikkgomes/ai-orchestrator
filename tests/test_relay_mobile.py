@@ -389,3 +389,93 @@ def test_notification_outbox_is_durable_deduplicated_and_contains_no_worker_text
     reopened.revoke(device["id"])
     with reopened.db() as db:
         assert db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0] == 0
+
+
+def test_native_notification_inbox_is_authenticated_durable_and_device_scoped(mobile):
+    app, local, remote, headers, _ = mobile
+    origin = {"Origin": "https://relay.example"}
+    endpoint = "/api/native/notifications"
+    assert remote.get(endpoint).status_code == 401
+    assert local.post(endpoint, headers=headers).status_code == 403
+    _, response = pair(local, remote, headers)
+    identifier = response.json()["device"]["id"]
+    assert remote.get(endpoint).status_code == 409
+    assert remote.post(endpoint, headers={"Origin": "https://evil.example"}).status_code == 403
+    assert remote.post(endpoint, headers=origin).json() == {"enabled": True}
+    assert remote.post(endpoint + "/test", headers=origin).json() == {"queued": True}
+    first = remote.get(endpoint).json()["notifications"]
+    assert len(first) == 1 and first[0]["alert"]["title"] == "Relay"
+    assert remote.get(endpoint).json()["notifications"] == first
+    other, token = app.state.devices.pair(app.state.devices.pairing(None)["code"], "Other", "another-client")
+    app.state.devices.native_enable(other["id"], True)
+    app.state.devices.native_test(other["id"])
+    other_id = app.state.devices.native_pending(other["id"])[0]["id"]
+    assert remote.post(endpoint + "/ack", json={"ids": [other_id]}, headers=origin).status_code == 200
+    assert app.state.devices.native_pending(other["id"])[0]["id"] == other_id
+    assert remote.post(endpoint + "/ack", json={"ids": [True]}, headers=origin).status_code == 400
+    assert remote.post(endpoint + "/ack", json={"ids": [first[0]["id"]]}, headers=origin).json() == {"acknowledged": True}
+    assert remote.get(endpoint).json()["notifications"] == []
+    app.state.devices.native_test(identifier)
+    # Reconnect/enable is idempotent and keeps offline alerts.
+    assert remote.post(endpoint, headers=origin).status_code == 200
+    assert len(remote.get(endpoint).json()["notifications"]) == 1
+    assert local.delete("/api/devices/" + identifier, headers=headers).status_code == 200
+    assert remote.get(endpoint).status_code == 401
+    with app.state.devices.db() as db:
+        assert db.execute("SELECT COUNT(*) FROM native_inbox WHERE device=?", (identifier,)).fetchone()[0] == 0
+
+
+def test_native_and_browser_notifications_share_event_collection_without_duplicate_transport(tmp_path):
+    store = DeviceStore(tmp_path)
+    native, _ = store.pair(store.pairing(None)["code"], "Android", "native")
+    browser, _ = store.pair(store.pairing(None)["code"], "Browser", "browser")
+    store.native_enable(native["id"], True)
+    store.subscribe(browser["id"], subscription())
+    payload = notification({"type": "task.status", "task_id": "t", "conversation_id": "c",
+                            "data": {"status": "waiting_for_approval", "error": "private text"}}, "server")
+    store.record_events("server", 12, [(12, payload)])
+    reopened = DeviceStore(tmp_path)
+    pending = reopened.native_pending(native["id"])
+    assert len(pending) == 1
+    assert pending[0]["alert"]["title"] == "Approval needed"
+    assert "private text" not in json.dumps(pending)
+    assert pending[0]["alert"]["url"] == "/#node=server&conversation=c&task=t"
+    with reopened.db() as db:
+        assert [row[0] for row in db.execute("SELECT device FROM outbox")] == [browser["id"]]
+    reopened.native_ack(native["id"], [pending[0]["id"]])
+    reopened.record_events("server", 12, [(12, payload)])
+    assert reopened.native_pending(native["id"]) == []
+    reopened.record_events("server", 13, [(13, payload)])
+    assert len(reopened.native_pending(native["id"])) == 1
+    reopened.native_enable(native["id"], True)
+    assert len(reopened.native_pending(native["id"])) == 1
+    reopened.subscribe(native["id"], subscription())
+    assert reopened.native_pending(native["id"]) is None
+    with reopened.db() as db:
+        assert db.execute("SELECT COUNT(*) FROM native_inbox").fetchone()[0] == 0
+    reopened.native_enable(native["id"], True)
+    reopened.record_events("server", 14, [(14, payload)])
+    with reopened.db() as db:
+        assert db.execute("SELECT COUNT(*) FROM outbox WHERE device=?", (native["id"],)).fetchone()[0] == 0
+        db.execute("UPDATE native_inbox SET created=0 WHERE device=?", (native["id"],))
+    assert reopened.native_pending(native["id"]) == []
+    reopened.native_test(native["id"])
+    reopened.native_enable(native["id"], False)
+    assert reopened.native_pending(native["id"]) is None
+
+
+def test_native_inbox_migrates_existing_device_storage(tmp_path):
+    import sqlite3
+    path = tmp_path / "devices.sqlite3"
+    with sqlite3.connect(path) as db:
+        db.execute("""CREATE TABLE devices (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL,
+            created REAL NOT NULL, last_seen REAL NOT NULL, expires REAL NOT NULL, subscription TEXT
+        )""")
+    store = DeviceStore(tmp_path)
+    device, token = store.pair(store.pairing(None)["code"], "Galaxy", "native")
+    store.native_enable(device["id"], True)
+    store.native_test(device["id"])
+    assert store.authenticate(token)["id"] == device["id"]
+    assert store.list()[0]["notifications"]
+    assert len(store.native_pending(device["id"])) == 1

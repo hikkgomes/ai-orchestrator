@@ -46,6 +46,19 @@ The QR code includes the matching address and one-time code. If entering a code 
 
 On Android, use Chrome's **More → Install and create shortcut → Install**. On iPhone or iPad, use Safari's **Share → Add to Home Screen**. Launch the installed web app.
 
+## Android app
+
+Relay has a lightweight, independently installable Android client. It uses Android's WebView for the shared workspace and a native notification service, not Chrome, Brave or browser push permissions. It works with Android 8 (API 26) or later.
+
+1. Install the signed Relay APK.
+2. Open Relay and enter the HTTPS address of an always-on connection host, or paste its one-time pairing link from **Connect phone**. Complete pairing inside Relay.
+3. Tap **Alerts → Enable native alerts**, allow Relay's own Android notification permission, then choose **Send test alert**.
+4. For prompt background delivery on devices with aggressive battery management, use **Alerts → Battery settings** and set Relay to unrestricted battery use. Test while the screen is locked, away from Wi-Fi, and after closing the interface.
+
+The listener uses an explicitly enabled foreground service with a quiet persistent connection notification. It reconnects automatically and retrieves acknowledged, device-scoped alerts from the server inbox; alerts can be retained for up to seven days (500 most recent per device). Tap an alert to open the corresponding conversation. Pause stops the phone listener without stopping remote work; unread alerts remain on the host. Force-stopping Relay or restrictive battery settings can delay alerts. No Firebase project, external notification service or browser notification permission is required.
+
+Build the APK with Android SDK platform 36, build-tools 36.0.0 and Java 21: run `android/build.sh` from the checkout. The default output is `android/build/Relay.apk`. A persistent signing identity is created outside the checkout at `~/.local/share/relay-android` (or `RELAY_ANDROID_SIGNING_DIR`). Protect and back up that directory privately: subsequent APK updates must use the same signing key. Never publish the signing key or its password. The server address and credentials are configured by the user at runtime and are not embedded in the binary.
+
 ## Notifications
 
 Open **Settings → Notifications on this device**, select **Enable notifications**, grant permission and use **Send test**. Confirm that the alert arrives and opens Relay, including when the interface is in the background.

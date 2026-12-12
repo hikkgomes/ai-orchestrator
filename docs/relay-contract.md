@@ -38,7 +38,7 @@ Use the available signed-in official clients without copying credentials or sile
 
 ## Applications and execution
 
-Provide a standalone Mac app and authenticated mobile access to the same conversations, approvals and results. Support execution on the local Mac and configured remote execution hosts. Keep one task owner for a repository, isolate concurrent writes and preserve work when a client disconnects. Route approval and completion notices to the active session and the user's available notification channel.
+Provide a standalone Mac app, a lightweight installable Android client with native alerts, and authenticated browser access to the same conversations, approvals and results. The Android app uses the shared workspace UI and a device-scoped, acknowledged notification inbox; notifications never require another browser's permission. Support execution on the local Mac and configured remote execution hosts. Keep one task owner for a repository, isolate concurrent writes and preserve work when a client disconnects. Route approval and completion notices to the active session and the user's available notification channel.
 
 Collapse worker conversations by default while keeping their exact contents inspectable. Provide normal programming workspace capabilities without filling the interface with workflow narration or implementation detail. Native Codex, Claude Code and Antigravity remain usable independently with their ordinary capabilities.
 

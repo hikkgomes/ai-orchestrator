@@ -55,6 +55,7 @@ include = [
     "scripts/",
     "tests/",
     "frontend/",
+    "android/",
     "examples/",
     "integrations/",
     "pyproject.toml",

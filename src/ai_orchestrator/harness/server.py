@@ -698,6 +698,53 @@ def build_app(
             return private_json({"error": "The browser push service did not accept the notification. Re-enable notifications and try again.",
                                  "kind": type(error).__name__}, 502)
 
+    async def native_notifications(request: Request) -> Response:
+        device = getattr(request.state, "harness_device", None)
+        if not device:
+            return private_json({"error": "Pair the Android app first."}, 403)
+        identifier = device["id"]
+        try:
+            if request.method != "GET":
+                enabled = request.method == "POST"
+                devices.native_enable(identifier, enabled)
+                return private_json({"enabled": enabled})
+            wait = int(request.query_params.get("wait", "0"))
+            if not 0 <= wait <= 25:
+                raise ValueError("Notification wait must be between zero and 25 seconds.")
+            deadline = time.monotonic() + wait
+            while True:
+                batch = devices.native_pending(identifier)
+                if batch is None:
+                    return private_json({"enabled": False, "notifications": []}, 409)
+                if batch or time.monotonic() >= deadline or await request.is_disconnected():
+                    return private_json({"enabled": True, "notifications": batch})
+                await asyncio.sleep(min(1, max(0, deadline - time.monotonic())))
+        except (ValueError, TypeError) as error:
+            return private_json({"error": str(error)}, 400)
+
+    async def native_notification_ack(request: Request) -> Response:
+        device = getattr(request.state, "harness_device", None)
+        if not device:
+            return private_json({"error": "Pair the Android app first."}, 403)
+        try:
+            values = await read_json(request, limit=4096)
+            if set(values) != {"ids"}:
+                raise ValueError("Send only the notification receipt IDs.")
+            devices.native_ack(device["id"], values["ids"])
+            return private_json({"acknowledged": True})
+        except (ValueError, TypeError) as error:
+            return private_json({"error": str(error)}, 400)
+
+    async def native_notification_test(request: Request) -> Response:
+        device = getattr(request.state, "harness_device", None)
+        if not device:
+            return private_json({"error": "Pair the Android app first."}, 403)
+        try:
+            devices.native_test(device["id"])
+            return private_json({"queued": True})
+        except ValueError as error:
+            return private_json({"error": str(error)}, 400)
+
     async def list_nodes(_request: Request) -> Response:
         async def status(entry):
             result = await NodeClient(nodes.get(entry["id"]), timeout=3).health()
@@ -807,6 +854,9 @@ def build_app(
             Route("/api/devices/{device_id}", revoke_device, methods=["DELETE"]),
             Route("/api/push/subscription", push_subscription, methods=["POST", "DELETE"]),
             Route("/api/push/test", test_push, methods=["POST"]),
+            Route("/api/native/notifications", native_notifications, methods=["GET", "POST", "DELETE"]),
+            Route("/api/native/notifications/ack", native_notification_ack, methods=["POST"]),
+            Route("/api/native/notifications/test", native_notification_test, methods=["POST"]),
             Route("/api/nodes", list_nodes, methods=["GET"]),
             Route("/api/nodes/{node_id}/{peer_path:path}", peer_request, methods=["GET", "POST", "DELETE"]),
             Route("/api/attachments", upload_attachment, methods=["POST"]),

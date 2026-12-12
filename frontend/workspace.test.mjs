@@ -1720,3 +1720,17 @@ test('work card identifies distinct planner and reviewer models on one provider'
         assert.match(f.document.querySelector('.work-card').textContent, /Codex · Astra · high plans · Claude · Sonnet · high builds · Codex · Sol · high reviews/);
     } finally { f.close(); }
 });
+
+test('Android app leaves notifications to its native listener', async () => {
+    let registrations = 0;
+    const f = await fixture({setup: window => {
+        Object.defineProperty(window.navigator, 'userAgent', {value: 'Android RelayAndroid/1.0'});
+        Object.defineProperty(window.navigator, 'serviceWorker', {value: {register: async () => { registrations++; }}});
+    }, handler: name => name === 'client' ? {authenticated: true, mode: 'device', push_public_key: 'BAAA'} : undefined});
+    try {
+        f.document.querySelector('#app-settings-button').click();
+        await until(() => f.document.querySelector('#app-settings-dialog').open);
+        assert.equal(registrations, 0);
+        assert.equal(f.document.querySelector('#notification-settings').hidden, true);
+    } finally { f.close(); }
+});

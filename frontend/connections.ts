@@ -53,7 +53,7 @@ export class Connections {
     async initialise(client: Value) {
         this.originClient = client;
         $("connect-phone").hidden = this.context().embedded || client.mode === "device";
-        if (this.context().embedded || !("serviceWorker" in navigator)) return;
+        if (this.context().embedded || navigator.userAgent.includes("RelayAndroid/") || !("serviceWorker" in navigator)) return;
         try {
             this.registration = await navigator.serviceWorker.register("/service-worker.js", { scope: "/" });
             if ("PushManager" in window) {
@@ -83,7 +83,7 @@ export class Connections {
         }
         if (!context.profiles.length) $("provider-connections").append(el("p", "Connection details will appear when this node is available.", "small-note"));
         $("device-settings").hidden = context.embedded;
-        $("notification-settings").hidden = context.embedded;
+        $("notification-settings").hidden = context.embedded || navigator.userAgent.includes("RelayAndroid/");
         $("embedded-settings-note").hidden = !context.embedded;
         $<HTMLDialogElement>("app-settings-dialog").showModal();
         if (context.embedded) return;

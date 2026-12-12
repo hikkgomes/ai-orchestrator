@@ -1,4 +1,4 @@
-"""Revocable owner devices and Web Push for the same Relay workspace."""
+"""Revocable owner devices, Web Push and the native notification inbox."""
 
 from __future__ import annotations
 
@@ -22,6 +22,8 @@ from cryptography.hazmat.primitives.asymmetric import ec
 DEVICE_COOKIE = "relay_device"
 DEVICE_LIFETIME = 90 * 24 * 60 * 60
 PAIR_LIFETIME = 10 * 60
+NATIVE_ALERT_LIFETIME = 7 * 24 * 60 * 60
+NATIVE_ALERT_LIMIT = 500
 log = logging.getLogger(__name__)
 
 
@@ -45,19 +47,28 @@ class DeviceStore:
                 CREATE TABLE IF NOT EXISTS devices (
                     id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL,
                     created REAL NOT NULL, last_seen REAL NOT NULL, expires REAL NOT NULL,
-                    subscription TEXT
+                    subscription TEXT,
+                    native_notifications INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS pairing (
                     code_hash TEXT PRIMARY KEY, expires REAL NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS attempts (client TEXT NOT NULL, at REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS cursors (node TEXT PRIMARY KEY, event_id INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS native_inbox (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, device TEXT NOT NULL,
+                    node TEXT, event_id INTEGER, payload TEXT NOT NULL, created REAL NOT NULL,
+                    UNIQUE(device,node,event_id)
+                );
+                CREATE INDEX IF NOT EXISTS native_inbox_device ON native_inbox(device,id);
                 CREATE TABLE IF NOT EXISTS outbox (
                     node TEXT NOT NULL, event_id INTEGER NOT NULL, device TEXT NOT NULL,
                     payload TEXT NOT NULL, next_try REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (node, event_id, device)
                 );
             """)
+            if "native_notifications" not in {row[1] for row in db.execute("PRAGMA table_info(devices)")}:
+                db.execute("ALTER TABLE devices ADD COLUMN native_notifications INTEGER NOT NULL DEFAULT 0")
         os.chmod(self.path, 0o600)
 
     @contextmanager
@@ -100,7 +111,7 @@ class DeviceStore:
             match = db.execute("DELETE FROM pairing WHERE code_hash=? AND expires>? RETURNING code_hash",
                                (_digest(cleaned), now)).fetchone() if re.fullmatch(r"[A-F0-9]{16}", cleaned) else None
             if match:
-                db.execute("INSERT INTO devices VALUES (?,?,?,?,?,?,NULL)",
+                db.execute("INSERT INTO devices(id,name,token_hash,created,last_seen,expires) VALUES (?,?,?,?,?,?)",
                            (identifier, name.strip(), _digest(token), now, now, now + DEVICE_LIFETIME))
         if not match:
             raise ValueError("That pairing code is invalid, expired or already used.")
@@ -120,18 +131,19 @@ class DeviceStore:
     def list(self) -> list[dict]:
         with self.db() as db:
             return [dict(row) for row in db.execute(
-                "SELECT id,name,created,last_seen,expires,subscription IS NOT NULL AS notifications "
+                "SELECT id,name,created,last_seen,expires,(subscription IS NOT NULL OR native_notifications=1) AS notifications "
                 "FROM devices WHERE expires>? ORDER BY created", (time.time(),))]
 
     def revoke(self, identifier: str) -> None:
         with self.db() as db:
             db.execute("DELETE FROM outbox WHERE device=?", (identifier,))
+            db.execute("DELETE FROM native_inbox WHERE device=?", (identifier,))
             db.execute("DELETE FROM devices WHERE id=?", (identifier,))
 
     def local_browser(self) -> tuple[dict, str]:
         token, identifier, now = secrets.token_urlsafe(48), secrets.token_hex(12), time.time()
         with self.db() as db:
-            db.execute("INSERT INTO devices VALUES (?,?,?,?,?,?,NULL)",
+            db.execute("INSERT INTO devices(id,name,token_hash,created,last_seen,expires) VALUES (?,?,?,?,?,?)",
                        (identifier, "Desktop browser", _digest(token), now, now, now + DEVICE_LIFETIME))
         return {"id": identifier, "name": "Desktop browser", "expires_at": now + DEVICE_LIFETIME}, token
 
@@ -145,6 +157,64 @@ class DeviceStore:
                 raise ValueError("Pair this device before enabling notifications.")
             if subscription is None:
                 db.execute("DELETE FROM outbox WHERE device=?", (identifier,))
+            else:
+                db.execute("UPDATE devices SET native_notifications=0 WHERE id=?", (identifier,))
+                db.execute("DELETE FROM native_inbox WHERE device=?", (identifier,))
+
+    @staticmethod
+    def _native_enabled(db, identifier: str) -> bool:
+        return bool(db.execute(
+            "SELECT 1 FROM devices WHERE id=? AND expires>? AND native_notifications=1",
+            (identifier, time.time()),
+        ).fetchone())
+
+    def native_enable(self, identifier: str, enabled: bool) -> None:
+        with self.db() as db:
+            changed = db.execute(
+                "UPDATE devices SET native_notifications=?,subscription=NULL WHERE id=? AND expires>?",
+                (int(enabled), identifier, time.time()),
+            ).rowcount
+            if not changed:
+                raise ValueError("Pair this device before enabling native notifications.")
+            db.execute("DELETE FROM outbox WHERE device=?", (identifier,))
+            if not enabled:
+                db.execute("DELETE FROM native_inbox WHERE device=?", (identifier,))
+
+    @staticmethod
+    def _prune_native(db, identifier: str) -> None:
+        db.execute("DELETE FROM native_inbox WHERE device=? AND created<?",
+                   (identifier, time.time() - NATIVE_ALERT_LIFETIME))
+        db.execute("DELETE FROM native_inbox WHERE device=? AND id NOT IN "
+                   "(SELECT id FROM native_inbox WHERE device=? ORDER BY id DESC LIMIT ?)",
+                   (identifier, identifier, NATIVE_ALERT_LIMIT))
+
+    def native_pending(self, identifier: str) -> list[dict] | None:
+        """Return a device-scoped batch, keeping it until acknowledged."""
+        with self.db() as db:
+            if not self._native_enabled(db, identifier):
+                return None
+            return [{"id": row["id"], "alert": json.loads(row["payload"])}
+                    for row in db.execute("SELECT id,payload FROM native_inbox WHERE device=? AND created>=? ORDER BY id LIMIT 20",
+                                          (identifier, time.time() - NATIVE_ALERT_LIFETIME))]
+
+    def native_ack(self, identifier: str, ids: list[int]) -> None:
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 20 or any(
+                type(value) is not int or not 1 <= value < 2**63 for value in ids):
+            raise ValueError("Send one to twenty valid notification receipt IDs.")
+        with self.db() as db:
+            if not self._native_enabled(db, identifier):
+                raise ValueError("Native notifications are not enabled for this device.")
+            db.executemany("DELETE FROM native_inbox WHERE device=? AND id=?", [(identifier, value) for value in ids])
+
+    def native_test(self, identifier: str) -> None:
+        with self.db() as db:
+            if not self._native_enabled(db, identifier):
+                raise ValueError("Enable native notifications on this device first.")
+            db.execute("INSERT INTO native_inbox(device,payload,created) VALUES (?,?,?)", (
+                identifier, json.dumps({"title": "Relay", "body": "Native notifications are connected.",
+                                        "tag": "relay-test", "url": "/"}), time.time(),
+            ))
+            self._prune_native(db, identifier)
 
     def cursor(self, node: str) -> int | None:
         with self.db() as db:
@@ -153,12 +223,33 @@ class DeviceStore:
 
     def record_events(self, node: str, cursor: int, notifications: list[tuple[int, dict]]) -> None:
         with self.db() as db:
-            devices = db.execute("SELECT id FROM devices WHERE subscription IS NOT NULL AND expires>?", (time.time(),)).fetchall()
+            timestamp = time.time()
+            devices = db.execute(
+                "SELECT id,subscription IS NOT NULL AS browser,native_notifications FROM devices "
+                "WHERE (subscription IS NOT NULL OR native_notifications=1) AND expires>?", (timestamp,)
+            ).fetchall()
+            # Cursor and enqueues commit together. An event already collected
+            # must not be re-enqueued after its native receipt was acknowledged.
+            previous = db.execute("SELECT event_id FROM cursors WHERE node=?", (node,)).fetchone()
             for event_id, payload in notifications:
+                if previous and event_id <= previous[0]:
+                    continue
+                serialized = json.dumps(payload)
                 for device in devices:
-                    db.execute("INSERT OR IGNORE INTO outbox(node,event_id,device,payload,next_try) VALUES (?,?,?,?,?)",
-                               (node, event_id, device[0], json.dumps(payload), time.time()))
-            db.execute("INSERT INTO cursors VALUES (?,?) ON CONFLICT(node) DO UPDATE SET event_id=excluded.event_id", (node, cursor))
+                    if device["browser"]:
+                        db.execute("INSERT OR IGNORE INTO outbox(node,event_id,device,payload,next_try) VALUES (?,?,?,?,?)",
+                                   (node, event_id, device["id"], serialized, timestamp))
+                    if device["native_notifications"]:
+                        db.execute("INSERT OR IGNORE INTO native_inbox(device,node,event_id,payload,created) VALUES (?,?,?,?,?)",
+                                   (device["id"], node, event_id, serialized, timestamp))
+            for device in devices:
+                if device["native_notifications"]:
+                    self._prune_native(db, device["id"])
+            db.execute("DELETE FROM native_inbox WHERE created<? OR device NOT IN "
+                       "(SELECT id FROM devices WHERE expires>? AND native_notifications=1)",
+                       (timestamp - NATIVE_ALERT_LIFETIME, timestamp))
+            db.execute("INSERT INTO cursors VALUES (?,?) ON CONFLICT(node) DO UPDATE SET "
+                       "event_id=MAX(cursors.event_id,excluded.event_id)", (node, cursor))
 
 
 def validate_subscription(subscription: dict) -> None:
