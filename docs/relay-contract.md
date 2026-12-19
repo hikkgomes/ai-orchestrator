@@ -22,6 +22,8 @@ Provide access to the original request, constraints, accepted plan and relevant 
 
 Planning and review can inspect relevant evidence and run permitted checks without editing implementation files, except Astra's brief-only planning which receives evidence from Neon. An implementer claiming completion with unresolved issues must continue. Unexpected changed paths require Neon's scope assessment against the original request before they can be committed. Required acceptance checks apply to the actual candidate, and their failure remains visible. Preserve exact vendor sessions and original messages across interruption and recovery.
 
+Relay owns task history. Plans describe commit boundaries and workers leave edits for review, including when a native session resumes. If an implementer creates ordinary local commits on the isolated task branch, Relay saves their tip under `refs/relay/recovery/` and returns only that branch to the last accepted increment or the original task baseline. The transaction preserves the index and working files. Relay verifies the resulting tree, records the recovery in Details and runs fresh checks and required reviews without asking the user to resume. An already restored baseline needs no repair. Shared commits, unexpected branch changes, ambiguous history or a concurrent update require inspection. Relay reports the action needed once and keeps the Git diagnostics in Details.
+
 ## Review evidence
 
 Every implementation and reconciliation review uses the locally installed Dissect diff workflow. A standalone audit of existing or whole-repository code uses Dissect full; a standalone change review uses Dissect diff with the requested Git base. The coordinator chooses the scope from the request, without new user-facing modes.

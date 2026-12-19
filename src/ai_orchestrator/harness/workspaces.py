@@ -13,6 +13,10 @@ class WorkspaceError(RuntimeError):
     pass
 
 
+class TaskHistoryError(WorkspaceError):
+    """The controller cannot safely recover the task branch on its own."""
+
+
 def git(root: Path, *args: str, env: dict | None = None, input: bytes | None = None) -> bytes:
     result = subprocess.run(["git", *args], cwd=root, input=input, capture_output=True, env=env, timeout=60)
     if result.returncode:
@@ -118,6 +122,64 @@ def candidate(root: Path) -> Candidate:
         Path(index_name).unlink(missing_ok=True)
         Path(index_name + ".lock").unlink(missing_ok=True)
     return Candidate(tree, head, paths)
+
+
+def _task_head(root: Path, common_dir: str, branch: str) -> str:
+    top, common, directory, head, ref = git(
+        root, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir",
+        "--git-dir", "HEAD", "--symbolic-full-name", "HEAD").decode().splitlines()
+    if (Path(top).resolve() != root.resolve() or Path(common).resolve() != Path(common_dir).resolve()
+            or Path(directory).resolve().parent != Path(common).resolve() / "worktrees"
+            or not branch.startswith("harness/") or ref != "refs/heads/" + branch):
+        raise TaskHistoryError("The task checkout changed. Restore its original branch before resuming.")
+    if any((Path(directory) / entry).exists() for entry in
+           ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "index.lock")):
+        raise TaskHistoryError("A Git operation is in progress. Finish it in the task checkout before resuming.")
+    return head
+
+
+def check_task_history(root: Path, common_dir: str, branch: str, baseline: str, *,
+                       after_worker: bool = False) -> dict | None:
+    """Only unwind local commits observed during an implementation turn we started."""
+    head = _task_head(root, common_dir, branch)
+    if head == baseline:
+        return None
+    if not after_worker:
+        raise TaskHistoryError("The task branch changed outside the worker's turn. Check which changes to keep before resuming.")
+
+    # A reset, merge, checkout or rewritten parent is not an ordinary worker
+    # commit, even if the new tip happens to descend from the expected one.
+    history = git(root, "rev-list", "--parents", "--first-parent", baseline + ".." + head).decode().splitlines()
+    log = git(root, "reflog", "show", "-n", str(len(history) + 1), "--format=%H %gs", "HEAD").decode().splitlines()
+    commits = [line.split()[0] for line in history]
+    if (not commits or commits[0] != head or len(log) != len(commits) + 1
+            or log[-1].split()[0] != baseline
+            or any(line != child + " " + parent or not entry.startswith(child + " commit:")
+                   for line, entry, child, parent in zip(history, log, commits, commits[1:] + [baseline]))):
+        raise TaskHistoryError("Git history was rewritten or merged. Check the task branch before resuming.")
+    ref = "refs/heads/" + branch
+    backups = "refs/relay/recovery/" + branch + "/"
+    backup = backups + head
+    refs = git(root, "for-each-ref", "--contains", commits[-1], "--format=%(refname)").decode().splitlines()
+    if [name for name in refs if not name.startswith(backups)] != [ref]:
+        raise TaskHistoryError("The worker's commits are shared. Check which version to keep before resuming.")
+    if git(root, "ls-files", "--unmerged"):
+        raise TaskHistoryError("Resolve the remaining file conflicts in the task checkout before resuming.")
+
+    # Back up the entire chain and compare-and-swap only the named task ref
+    # in one transaction. Never reset files, replace the index or move HEAD
+    # through a potentially changed symbolic reference.
+    before = candidate(root)
+    if before.head != head or _task_head(root, common_dir, branch) != head:
+        raise TaskHistoryError("The task changed during recovery. Stop the other writer before resuming.")
+    save = "verify" if backup in refs else "create"
+    git(root, "update-ref", "--no-deref", "--stdin", "-m", "Relay: retain worker edits for review",
+        input=f"{save} {backup} {head}\nupdate {ref} {baseline} {head}\n".encode())
+    after = candidate(root)
+    if after.head != baseline or after.fingerprint != before.fingerprint or _task_head(root, common_dir, branch) != baseline:
+        raise TaskHistoryError("The saved edits changed during recovery. Compare the checkout with the backup in Details before resuming.")
+    return {"backup": backup, "worker_head": head, "baseline": baseline, "commits": len(commits),
+            "fingerprint": after.fingerprint}
 
 
 def diff(root: Path, limit: int = 120000) -> str:

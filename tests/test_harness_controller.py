@@ -377,23 +377,224 @@ def test_overlapping_changes_are_resolved_in_isolation_or_preserved(tmp_path, re
     run(scenario())
 
 
-def test_worker_cannot_create_unreviewed_history(tmp_path, repository):
-    async def rogue_commit(spec, request, kwargs, count):
-        (request.cwd / "unreviewed.txt").write_text("Unreviewed")
-        git(request.cwd, "add", "--", "unreviewed.txt")
-        git(request.cwd, "commit", "-m", "Worker bypassed controller")
+@pytest.mark.parametrize("commits", [1, 2])
+def test_worker_commits_are_saved_and_reviewed_before_delivery(tmp_path, repository, commits):
+    observed = {}
+
+    async def implement(spec, request, kwargs, count):
+        root = request.cwd
+        assert "Relay owns Git history" in request.prompt
+        if count == 1:
+            (root / "first").write_text("first")
+            return
+        assert request.session_id == "session-implementer"
+        observed["baseline"] = git(root, "rev-parse", "HEAD")
+        for i in range(commits):
+            (root / "worker").write_text(f"change {i}")
+            git(root, "add", "worker")
+            git(root, "commit", "-m", "Unreviewed worker commit")
+        observed["tip"] = git(root, "rev-parse", "HEAD")
+        (root / "README.md").write_text("staged edit")
+        git(root, "add", "README.md")
+        observed["index"] = git(root, "write-tree")
+        (root / "README.md").write_text("final edit")
+        (root / "extra").write_text("additional work")
+
+    async def review(spec, request, kwargs):
+        if "tip" in observed:
+            assert git(request.cwd, "rev-parse", "HEAD") == observed["baseline"]
+            assert git(request.cwd, "write-tree") == observed["index"]
+            assert "worker" in request.prompt and "extra" in request.prompt
+            assert (request.cwd / "README.md").read_text() == "final edit"
+
     async def scenario():
-        runner = Worker(implementer=rogue_commit)
+        runner = Worker(implementer=implement, reviewer=review)
+        check = [sys.executable, "-c", "from pathlib import Path; assert Path('first').exists()"]
+        controller, project = await setup(tmp_path, repository, runner, checks=[check])
+        try:
+            units = [{"title": name, "instructions": name} for name in ("First", "Second")]
+            task = await controller.start_task(project["id"], "Implement both", units=units, _delivery="apply")
+            await controller.wait_idle()
+            result = controller.task(task["id"])
+            assert result["status"] == "integrated", result["error"]
+            assert runner.implementations == 2
+            assert not any(e["type"] == "task.status" and e["data"]["status"] == "blocked"
+                           for e in controller.events(task_id=task["id"]))
+            unit = result["units"][1]
+            rows = [r for r in result["receipts"] if r["unit_index"] == 1]
+            proofs = [r for r in rows if r["kind"] in {"history", "validation", "review", "commit"}]
+            assert [(r["kind"], r["status"]) for r in proofs] == [
+                ("history", "recovered"), ("validation", "passed"), ("review", "approved"), ("commit", "completed")]
+            assert all(r["fingerprint"] == unit["fingerprint"] for r in proofs)
+            saved = proofs[0]["details"]
+            assert saved["commits"] == commits
+            assert git(repository, "rev-parse", saved["backup"]) == observed["tip"]
+            assert git(repository, "rev-parse", "HEAD^") == observed["baseline"]
+            assert git(repository, "rev-parse", "HEAD") != observed["tip"]
+            assert (repository / "worker").read_text() == f"change {commits - 1}"
+            assert (repository / "extra").read_text() == "additional work"
+            assert (repository / "README.md").read_text() == "final edit"
+        finally:
+            await controller.close()
+    run(scenario())
+
+
+def test_worker_commit_recovery_keeps_failed_review_blocking_and_exact_session(tmp_path, repository):
+    async def implement(spec, request, kwargs, count):
+        (request.cwd / "change").write_text("preserved")
+        git(request.cwd, "add", "change")
+        git(request.cwd, "commit", "-m", "worker")
+
+    async def review(spec, request, kwargs):
+        if not request.session_id:
+            raise ProviderBlocked("Review unavailable", provider="claude", session_id="original-review")
+        assert request.session_id == "original-review"
+
+    async def scenario():
+        runner = Worker(implementer=implement, reviewer=review)
         controller, project = await setup(tmp_path, repository, runner)
         try:
             task = await controller.start_task(project["id"], "Implement change")
             await controller.wait_idle()
-            assert controller.task(task["id"])["status"] == "blocked"
-            assert "unreviewed history" in controller.task(task["id"])["error"]
-            assert not any(request.role == "reviewer" for _, request in runner.calls)
+            saved = controller.task(task["id"])
+            assert saved["status"] == "blocked" and "Review unavailable" in saved["error"]
+            assert not any(row["kind"] == "commit" for row in saved["receipts"])
+            root = Path(saved["worktree"])
+            assert git(root, "rev-parse", "HEAD") == git(repository, "rev-parse", "HEAD")
+            assert (root / "change").read_text() == "preserved"
+            await controller.resume_task(task["id"])
+            await controller.wait_idle()
+            assert controller.task(task["id"])["status"] == "ready"
+            assert runner.implementations == 1
         finally:
             await controller.close()
     run(scenario())
+
+
+@pytest.mark.parametrize("action", ["shared", "switched", "detached", "amended"])
+def test_worker_cannot_create_unreviewed_history(tmp_path, repository, action):
+    async def rogue_commit(spec, request, kwargs, count):
+        if action == "switched":
+            git(request.cwd, "switch", "-c", "other")
+        elif action == "detached":
+            git(request.cwd, "switch", "--detach")
+        (request.cwd / "unreviewed.txt").write_text("Unreviewed")
+        git(request.cwd, "add", "--", "unreviewed.txt")
+        git(request.cwd, "commit", *(["--amend"] if action == "amended" else []), "-m", "Worker bypassed controller")
+        if action == "shared":
+            git(request.cwd, "branch", "someone-else")
+    async def scenario():
+        runner = Worker(implementer=rogue_commit)
+        controller, project = await setup(tmp_path, repository, runner)
+        try:
+            chat = controller.create_conversation(project["id"])
+            task = await controller.start_task(project["id"], "Implement change", conversation_id=chat["id"])
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == "blocked"
+            assert saved["pending_action"]["kind"] == "history"
+            assert not any(r["kind"] == "commit" for r in saved["receipts"])
+            root = Path(saved["worktree"])
+            tip = git(root, "rev-parse", "HEAD")
+            assert tip != git(repository, "rev-parse", "HEAD")
+            assert git(root, "show", "HEAD:unreviewed.txt") == b"Unreviewed"
+            assert not git(root, "for-each-ref", "refs/relay/recovery")
+            messages = controller.conversation(chat["id"])["messages"]
+            assert len(messages) == 1 and messages[0]["content"] == "Paused. " + saved["error"]
+            await controller.send_message(chat["id"], "Why did you stop though?", "why")
+            await controller.wait_idle()
+            assert controller.conversation(chat["id"])["messages"][-1]["content"] == messages[0]["content"]
+            await controller.resume_task(task["id"])
+            await controller.wait_idle()
+            assert controller.task(task["id"])["status"] == "blocked"
+            assert git(root, "rev-parse", "HEAD") == tip
+            assert [request.role for _, request in runner.calls] == ["implementer"]
+        finally:
+            await controller.close()
+    run(scenario())
+
+
+def test_recovery_rechecks_identical_tree_after_worker_correction(tmp_path, repository):
+    async def implement(spec, request, kwargs, count):
+        (request.cwd / "change").write_text("unchanged")
+        if count == 2:
+            git(request.cwd, "add", "change")
+            git(request.cwd, "commit", "-m", "worker retry")
+
+    async def review(spec, request, kwargs):
+        if not request.session_id:
+            data = {"verdict": "changes_requested", "summary": "Check the change again.",
+                    "findings": ["Recheck the file"], "reviewed_files": ["change"], "limitations": []}
+            return ProviderResult(spec.provider, "test", "review", json.dumps(data), data, 0)
+        assert "including staged changes" in request.prompt
+
+    async def scenario():
+        runner = Worker(implementer=implement, reviewer=review)
+        controller, project = await setup(tmp_path, repository, runner, repairs=1,
+                                          checks=[[sys.executable, "-c", "pass"]])
+        try:
+            task = await controller.start_task(project["id"], "Implement change")
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == "ready", saved["error"]
+            rows = [r for r in saved["receipts"] if r["kind"] in {"validation", "review", "history"}]
+            assert [r["status"] for r in rows] == ["passed", "changes_requested", "recovered", "passed", "approved"]
+            assert len({r["fingerprint"] for r in rows}) == 1
+        finally:
+            await controller.close()
+    run(scenario())
+
+
+def test_interrupted_worker_commit_and_later_reset_do_not_create_a_second_pause(tmp_path, repository):
+    async def implement(spec, request, kwargs, count):
+        root = request.cwd
+        if count == 1:
+            (root / "edit").write_text("keep this")
+            git(root, "add", "edit")
+            git(root, "commit", "-m", "worker")
+            raise ProviderBlocked("Temporary quota limit", provider=spec.provider, session_id="original")
+        assert request.session_id == "original" and "Do not stage, commit, reset" in request.prompt
+        assert git(root, "rev-parse", "HEAD") == git(repository, "rev-parse", "HEAD")
+        git(root, "reset", "--mixed", "HEAD")
+        assert (root / "edit").read_text() == "keep this"
+
+    async def scenario():
+        runner = Worker(implementer=implement)
+        controller, project = await setup(tmp_path, repository, runner)
+        try:
+            task = await controller.start_task(project["id"], "Implement change")
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == "waiting_for_quota", saved["error"]
+            assert not any(row["kind"] == "commit" for row in saved["receipts"])
+            await controller.resume_task(task["id"])
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == "ready", saved["error"]
+            assert [r["status"] for r in saved["receipts"] if r["kind"] == "history"] == ["recovered"]
+            assert git(Path(saved["worktree"]), "show", "HEAD:edit") == b"keep this"
+        finally:
+            await controller.close()
+    run(scenario())
+
+
+def test_history_recovery_never_overwrites_a_concurrent_commit(tmp_path, repository, monkeypatch):
+    from ai_orchestrator.harness import workspaces
+    root = tmp_path / "task"
+    task = workspaces.create_worktree(repository, root, "1234567890abcdef")
+    common = workspaces.resolve_project(repository)["common_dir"]
+    git(root, "commit", "--allow-empty", "-m", "worker")
+
+    def race(checkout, *args, **kwargs):
+        if args[0] == "update-ref":
+            git(checkout, "commit", "--allow-empty", "-m", "independent")
+        return git(checkout, *args, **kwargs)
+
+    monkeypatch.setattr(workspaces, "git", race)
+    with pytest.raises(workspaces.WorkspaceError):
+        workspaces.check_task_history(root, common, task["branch"], task["base_head"], after_worker=True)
+    assert git(root, "log", "-1", "--format=%s").strip() == b"independent"
+    assert not git(root, "for-each-ref", "refs/relay/recovery")
 
 
 def test_conversation_idempotency_and_session_persistence(tmp_path, repository):

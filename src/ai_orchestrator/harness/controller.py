@@ -28,7 +28,7 @@ from .providers import brief_planner, native_usage
 from .model_catalogue import ModelCatalogue
 from .routing import select_route
 from .store import Store, encode, identifier, now
-from .workspaces import Candidate, WorkspaceError, apply_working_changes, assert_unchanged, candidate, commit, create_worktree, diff, ensure_clean, git, reconcile_tree, resolve_project, snapshot_commit
+from .workspaces import Candidate, TaskHistoryError, WorkspaceError, apply_working_changes, assert_unchanged, candidate, check_task_history, commit, create_worktree, diff, ensure_clean, git, reconcile_tree, resolve_project, snapshot_commit
 
 
 class ControllerError(RuntimeError):
@@ -37,6 +37,13 @@ class ControllerError(RuntimeError):
 
 class BusyProject(ControllerError):
     pass
+
+
+GIT_OWNERSHIP = (
+    "Relay alone manages task branches, recovery, commits and integration after checks and review. "
+    "Describe commit boundaries as deliverables. Never ask a worker to stage, commit, reset, change branches "
+    "or repair Git history. Resolve routine issues within scope without asking the user."
+)
 
 
 IMPLEMENTATION_SCHEMA = {
@@ -684,9 +691,9 @@ class Controller:
         if task["status"] in {"blocked", "interrupted", "waiting_for_quota", "waiting_for_approval", "cancelled"}:
             if pending.get("kind") == "tool_approval":
                 blocker = f"{pending.get('provider') or 'The worker'} is waiting for your tool approval."
-            elif pending.get("kind") in {"input", "wait"}:
-                # A coordinator decision is intended for the owner. Only its
-                # opening paragraph is needed here; the full reply stays saved.
+            elif pending.get("kind") in {"input", "wait", "history"}:
+                # Only the opening paragraph is needed here. Keep the full
+                # decision and any diagnostics in the saved task.
                 reason = pending.get("reason") or ""
                 blocker = reason.split("\n\n", 1)[0][:500] or "Waiting for a decision."
             else:
@@ -713,6 +720,8 @@ class Controller:
         # active call or a silent stream is not proof of continuous activity.
         progress = evidence["progress"]
         state = evidence["status"]
+        if state == "blocked" and evidence["pending_action"].get("kind") == "history":
+            return "Paused. " + evidence["blocker"]
         names = {"agy": "Neon", "codex": "Codex", "claude": "Claude"}
         states = {"ready": "Complete in the task branch", "integrated": "Integrated",
                   "waiting_for_approval": "Waiting for approval", "waiting_for_quota": "Waiting for subscription quota"}
@@ -1134,7 +1143,8 @@ class Controller:
             source_clean = not git(source, "status", "--porcelain", "--untracked-files=normal").strip()
             baseline_tree = git(source, "rev-parse", task["base_head"] + "^{tree}").decode().strip()
             for index, unit in enumerate(task["units"]):
-                receipts = self.store.all("SELECT * FROM receipts WHERE task_id=? AND unit_index=? AND fingerprint=?", (task_id, index, unit["fingerprint"]))
+                receipts = self.store.all("SELECT * FROM receipts WHERE task_id=? AND unit_index=? AND fingerprint=? AND id>?",
+                                          (task_id, index, unit["fingerprint"], unit.get("recovery_receipt", 0)))
                 for reviewer in unit["required_reviewers"]:
                     if not any(r["kind"] == "review" and r["provider"] == reviewer and r["status"] == "approved" and not r["details"].get("findings") for r in receipts):
                         raise ControllerError(f"Increment {index + 1} lacks its required {reviewer} review receipt.")
@@ -1419,6 +1429,15 @@ class Controller:
         chat = config.get("conversation_settings")
         if chat and chat["settings"]["instructions"]:
             request = replace(request, prompt=request.prompt + "\n\nSession instructions (the current request takes precedence):\n" + chat["settings"]["instructions"])
+        if request.role == "implementer":
+            # Apply this after forwarded feedback, including on resumed native sessions.
+            request = replace(request, prompt=request.prompt + (
+                "\n\nRelay owns Git history. Leave your edits in this checkout for checks and review. "
+                "Do not stage, commit, reset, switch branches, create worktrees, merge, push or deploy. "
+                "Treat any conflicting commit or recovery steps above as Relay's work, including in an earlier plan."
+            ))
+        elif request.role == "planner":
+            request = replace(request, prompt=request.prompt + "\n\n" + GIT_OWNERSHIP)
         current_unit = self._task(task_id)["unit_index"] if task_id else None
         self.store.worker_message(provider, request.role, "sent", request.prompt, task_id=task_id, conversation_id=conversation_id, unit_index=current_unit, session_id=request.session_id, model=spec.model, status="sent", metadata={"timeout_seconds": spec.timeout_seconds, "effort": spec.effort})
         def on_process(pid, pgid):
@@ -1558,6 +1577,7 @@ class Controller:
                     "Split large work into coherent independently verifiable increments with precise deliverables, file scope and acceptance checks. Use available subscriptions rather than exhausting a single premium model. Preserve explicit owner model choices. "
                     "Planning and review may be omitted for suitable work, not to bypass required evidence. Explicit session/message choices win. Reuse relevant native sessions; brief-only Astra planning is separate from repository review. "
                     "Ensure unresolved work continues; a model claiming completion is not acceptance. "
+                    f"{GIT_OWNERSHIP} {REPLY_GUIDANCE} "
                     "For a standalone read-only code review or audit, choose action=review and review_scope=diff for changed code or full for existing/whole-repository code. "
                     "For local uncommitted changes only set review_base=HEAD; for a specified branch or commit use that ref. "
                     "Relay will prepare the correct Dissect evidence before you review; do not investigate or present review findings before that action. "
@@ -1738,6 +1758,9 @@ class Controller:
         if conversation and conversation["provider"] == "external":
             conversation = None
         provider = conversation["provider"] if conversation else config["roles"]["coordinator"]
+        purpose += "\n" + GIT_OWNERSHIP + " If user input is essential, ask the specific question briefly and explain why it matters."
+        if unit.get("recovery_receipt"):
+            purpose += " Relay already saved the worker's commits and restored the review baseline. Continue with the remaining work."
         context = {
             "goal": task["goal"], "unit": unit["instructions"], "purpose": purpose,
             "accepted_plan": unit.get("plan"),
@@ -1934,6 +1957,24 @@ class Controller:
         self._queue_retry(task["id"], retry_at)
         return False
 
+    def _check_history(self, task: dict, project: dict, unit: dict, *, after_worker: bool = False) -> None:
+        index = task["unit_index"]
+        baseline = task["units"][index - 1]["commit"] if index else task["base_head"]
+        try:
+            recovery = check_task_history(Path(task["worktree"]), project["common_dir"], task["branch"],
+                                          baseline, after_worker=after_worker)
+        except (WorkspaceError, OSError, ValueError, subprocess.SubprocessError) as error:
+            self.store.receipt(task["id"], index, "history", "blocked",
+                               details={"baseline": baseline, "branch": task["branch"], "error": str(error)})
+            if isinstance(error, TaskHistoryError):
+                raise
+            raise TaskHistoryError("Relay couldn't verify the task branch. Check the Git error in Details before resuming.") from error
+        if recovery:
+            unit.pop("scope_accepted", None)
+            unit["recovery_receipt"] = self.store.receipt(
+                task["id"], index, "history", "recovered", fingerprint=recovery["fingerprint"], details=recovery)
+            self._save_unit(task["id"], index, unit)
+
     async def _run(self, task_id: str, cancel: asyncio.Event):
         from .providers import ProviderError, ProviderRequest
         try:
@@ -1961,6 +2002,7 @@ class Controller:
                         if cancel.is_set():
                             raise asyncio.CancelledError
                         await self._plan(task, unit, cancel)
+                        self._check_history(task, project, unit)
                         steering_version = self.store.one("SELECT COALESCE(MAX(id),0) AS value FROM steering WHERE task_id=?", (task_id,))["value"]
                         attempt = unit.get("attempts", 0)
                         if unit.get("pending_candidate"):
@@ -1975,13 +2017,12 @@ class Controller:
                             key = self._worker_session_key(config, unit, "implementer", provider)
                             worker_config = self._worker_config(config, unit, provider, "implementer")
                             session_id = self._task(task_id)["sessions"].get(key)
-                            implementation_head = git(root, "rev-parse", "HEAD").decode().strip()
                             body = unit.get("feedback") or unit.get("plan") or unit["instructions"]
                             prompt = body + ("\n\nRespond and continue the implementation." if unit.get("feedback") else "\n\nImplement this plan." if unit.get("plan") else "\n\nImplement this.")
                             if not session_id:
                                 if unit.get("feedback"):
                                     prompt += "\n\nAccepted plan:\n" + unit["plan"] if unit.get("plan") else "\n\nUnit instructions:\n" + unit["instructions"]
-                                prompt += "\n\nGoal:\n" + task["goal"] + "\n\nScope: " + encode(unit["files"]) + "\nWork in this checkout. Preserve existing work. Commits, integration and final checks are handled after your reply; do not commit, push, merge or deploy."
+                                prompt += "\n\nGoal:\n" + task["goal"] + "\n\nScope: " + encode(unit["files"]) + "\nWork in this checkout. Preserve existing work."
                             steering = self._steering(task_id)
                             if steering and (not session_id or unit.get("steering_version") != steering_version):
                                 prompt += "\n\nUser instructions:\n" + steering
@@ -1995,11 +2036,12 @@ class Controller:
                             except BaseException as error:
                                 self._save_session(task_id, key, getattr(error, "session_id", None))
                                 self.store.receipt(task_id, index, "implementation", "blocked", provider=provider, details={"error": str(error), "session_id": getattr(error, "session_id", None), "attempt": attempt + 1, "requested_model": worker_config["providers"][provider]["model"], "requested_effort": worker_config["providers"][provider]["effort"]})
+                                if not cancel.is_set() and not self._closing:
+                                    self._check_history(task, project, unit, after_worker=True)
                                 raise
                             self._save_session(task_id, key, result.session_id)
                             self.store.receipt(task_id, index, "implementation", result.data["status"], provider=provider, details={"model": result.model, "requested_model": worker_config["providers"][provider]["model"], "requested_effort": worker_config["providers"][provider]["effort"], "session_id": result.session_id, "summary": _reply(result), "issues": result.data["issues"], "attempt": attempt + 1})
-                            if git(root, "rev-parse", "HEAD").decode().strip() != implementation_head:
-                                raise ControllerError("The implementation worker created or changed a commit. The controller cannot accept unreviewed history; work was preserved for inspection.")
+                            self._check_history(task, project, unit, after_worker=True)
                             if result.data["status"] != "complete" or result.data["issues"]:
                                 message = _reply(result)
                                 if result.data["status"] == "complete":
@@ -2056,12 +2098,13 @@ class Controller:
                         self._save_unit(task_id, index, unit)
                         feedbacks: list[str] = []
                         self._state(task_id, "validating")
+                        evidence_after = unit.get("recovery_receipt", 0)
                         if config["policy"]["require_checks"] and not unit["checks"]:
                             raise ControllerError("This project's policy requires validation, but no check is configured in .harness.toml or discovered from its project tooling.")
                         if not unit["checks"]:
                             self.store.receipt(task_id, index, "validation", "not_configured", fingerprint=expected.fingerprint, details={"environment": "local", "message": "No automated check configured.", "steering_version": steering_version})
                         for check in unit["checks"]:
-                            previous_checks = self.store.all("SELECT * FROM receipts WHERE task_id=? AND unit_index=? AND kind='validation' AND fingerprint=? AND status='passed' ORDER BY id DESC", (task_id, index, expected.fingerprint))
+                            previous_checks = self.store.all("SELECT * FROM receipts WHERE task_id=? AND unit_index=? AND kind='validation' AND fingerprint=? AND status='passed' AND id>? ORDER BY id DESC", (task_id, index, expected.fingerprint, evidence_after))
                             if any(receipt["details"].get("steering_version", 0) == steering_version and all(receipt["details"].get(key) == value for key, value in check.items()) for receipt in previous_checks):
                                 continue
                             outcome = await self._check(task_id, index, root, check, cancel)
@@ -2087,13 +2130,15 @@ class Controller:
                                 key = self._worker_session_key(config, unit, "reviewer", reviewer)
                                 reviewer_config = self._worker_config(config, unit, reviewer, "reviewer")
                                 session_id = self._task(task_id)["sessions"].get(key)
-                                previous_reviews = self.store.all("SELECT * FROM receipts WHERE task_id=? AND unit_index=? AND kind='review' AND provider=? AND fingerprint=? AND status='approved' ORDER BY id DESC", (task_id, index, reviewer, expected.fingerprint))
+                                previous_reviews = self.store.all("SELECT * FROM receipts WHERE task_id=? AND unit_index=? AND kind='review' AND provider=? AND fingerprint=? AND status='approved' AND id>? ORDER BY id DESC", (task_id, index, reviewer, expected.fingerprint, evidence_after))
                                 if any(receipt["details"].get("session_key") == key and receipt["details"].get("steering_version", 0) == steering_version and all(receipt["details"].get("requested_" + field) == reviewer_config["providers"][reviewer][field] for field in ("model", "effort")) and (review_evidence is None or (
                                     (receipt["details"].get("dissect") or {}).get("sha256") == review_evidence.digest
                                     and (receipt["details"].get("dissect") or {}).get("index") == review_evidence.index
                                 )) for receipt in previous_reviews):
                                     continue
                                 review_prompt = _reply(implementation_result) + "\n\nReview the implementation."
+                                if evidence_after:
+                                    review_prompt += " Relay saved the worker's commits separately. Review all current edits against HEAD, including staged changes."
                                 if not session_id:
                                     review_prompt += "\n\nGoal:\n" + task["goal"] + "\n\n" + unit["instructions"]
                                 if not session_id and unit.get("plan") and not unit.get("independent_review"):
@@ -2101,7 +2146,7 @@ class Controller:
                                 review_prompt += "\n\nCheck the actual candidate against every assigned requirement and the permitted scope, not the implementer's completion claim. Identify omitted work and unsolicited changes."
                                 # Only this candidate's latest validation is relevant. Earlier
                                 # failures are not reintroduced as unresolved findings.
-                                check_rows = self.store.all("SELECT * FROM receipts WHERE task_id=? AND unit_index=? AND kind='validation' AND fingerprint=? ORDER BY id DESC", (task_id, index, expected.fingerprint))
+                                check_rows = self.store.all("SELECT * FROM receipts WHERE task_id=? AND unit_index=? AND kind='validation' AND fingerprint=? AND id>? ORDER BY id DESC", (task_id, index, expected.fingerprint, evidence_after))
                                 checks = [next(row for row in check_rows if row["status"] == "passed" and row["details"].get("steering_version", 0) == steering_version and all(row["details"].get(field) == value for field, value in check.items())) for check in unit["checks"]]
                                 review_prompt += "\n\nEvidence:\n" + encode({"tree": expected.fingerprint, "changed_files": expected.files, "validation": [row["details"] for row in checks], "worker_checks": unit.get("worker_checks", [])})
                                 if unit.get("worker_checks"):
@@ -2150,6 +2195,7 @@ class Controller:
                             continue
                         if cancel.is_set():
                             raise asyncio.CancelledError
+                        self._check_history(task, project, unit)
                         revision = commit(root, expected, unit["title"])
                         unit.update(status="completed", commit=revision, fingerprint=expected.fingerprint, pending_candidate=None, feedback="")
                         self._save_unit(task_id, index, unit)
@@ -2183,6 +2229,12 @@ class Controller:
             elif status == "blocked" and (getattr(error, "denied_tools", None) or (isinstance(error, ProviderError) and re.search(r"permission|denied|requires? approval", detail, re.I))):
                 status = "waiting_for_approval"
                 self.store.update_task(task_id, pending_action={"kind": "permission", "provider": getattr(error, "provider", ""), "role": getattr(error, "role", ""), "reason": detail, "denied_tools": getattr(error, "denied_tools", []), "retry_at": None, "resolution": "Resolve the required access in the provider client, then resume. Resuming retries the call; it does not grant blanket permission."})
+            if status == "blocked" and isinstance(error, TaskHistoryError):
+                self.store.update_task(task_id, pending_action={"kind": "history", "reason": detail})
+                self._state(task_id, status, detail)
+                if task["conversation_id"]:
+                    self._message(task["conversation_id"], "system", "Paused. " + detail, status)
+                return
             self._state(task_id, status, detail[:10000])
             if not self._closing and status in {"blocked", "waiting_for_quota", "waiting_for_approval"} and task["conversation_id"]:
                 conversation = self.conversation(task["conversation_id"])
@@ -2265,7 +2317,7 @@ class Controller:
                 await self._ensure_models()
                 project_path = Path(self._project(task["project_id"])["path"])
                 summary_config = effective_config(self._configuration(project_path), self._settings_snapshot(current))
-                prompt = summary_config["instructions"]["communication"] + "\n" + prompt
+                prompt = summary_config["instructions"]["communication"] + "\n" + REPLY_GUIDANCE + "\n" + prompt
                 root = Path(task["worktree"] or project_path)
                 result = await self._invoke(current["provider"], summary_config, ProviderRequest(prompt=prompt, cwd=root, role="coordinator", session_id=current["session_id"]), cancel, task_id=task_id, conversation_id=conversation_id)
                 if result.session_id:

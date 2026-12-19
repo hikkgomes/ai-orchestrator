@@ -1117,6 +1117,7 @@ def test_missing_dissect_blocks_review_and_preserves_implementation(tmp_path):
     "What exactly is being done right now?",
     "Could you give me a progress update?",
     "How much is left?",
+    "Why did you stop though?",
     "How is the current task progressing? This is a read-only status enquiry. Do not steer, interrupt or change the ongoing work.",
 ])
 def test_clear_progress_enquiries(message):
@@ -1126,6 +1127,7 @@ def test_clear_progress_enquiries(message):
 
 @pytest.mark.parametrize("message", [
     "How is it going? Also restart it.",
+    "Why did you stop though? Resume it.",
     "Give me a progress update and then implement the other changes.",
     "Continue the task.",
     "Yes, use the alternative.",

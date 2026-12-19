@@ -116,7 +116,7 @@ _PROGRESS_QUESTIONS = (
     rf"(?:is|are) {_SUBJECT} (?:still )?(?:running|working|going|active|stuck|blocked|paused|finished|done|complete)",
     rf"(?:has|have|did) {_SUBJECT} (?:stop(?:ped)?|finish(?:ed)?|stall(?:ed)?|pause(?:d)?|complete(?:d)?)",
     rf"why (?:is|are) {_SUBJECT} (?:blocked|paused|stuck)",
-    rf"why did {_SUBJECT} stop",
+    rf"why did {_SUBJECT} stop(?: though)?",
 )
 
 
