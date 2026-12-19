@@ -132,11 +132,51 @@ REPLY_GUIDANCE = (
 )
 
 
+def _gemini_auth_startup(error) -> bool:
+    """Only the native zero-turn failure proves that the prompt never ran."""
+    if error.provider != "agy" or error.denied_tools or len(error.raw_events) != 1:
+        return False
+    event = error.raw_events[0]
+    result = event.get("result")
+    return (event.get("event") == "result" and isinstance(result, dict)
+            and result.get("status") == "ERROR" and result.get("error") == "authentication failed or timed out"
+            and result.get("num_turns") == 0 and result.get("conversation_id") == ""
+            and result.get("response") == "" and isinstance(result.get("usage"), dict)
+            and result["usage"].get("total_tokens") == 0)
+
+
+async def _gemini_available(executable, cancel, delays):
+    # Probe the subscription client without passing a prompt or reading secrets.
+    from .providers import provider_environment
+
+    def probe():
+        try:
+            result = subprocess.run([executable, "usage"], env=provider_environment(),
+                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=12)
+            return result.returncode == 0 and bool(result.stdout.strip())
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    for delay in delays:
+        try:
+            await asyncio.wait_for(cancel.wait(), timeout=delay)
+            raise asyncio.CancelledError
+        except asyncio.TimeoutError:
+            pass
+        if await asyncio.to_thread(probe):
+            if cancel.is_set():
+                raise asyncio.CancelledError
+            return True
+    return False
+
+
 def _provider_problem(detail: str, provider: str) -> str | None:
     """Explain known failures without hiding their category."""
     name = {"agy": "Gemini", "codex": "Codex", "claude": "Claude"}.get(provider, "The provider")
     if re.search(r"permission[_ -]denied|denied.*permission|required tool access was denied|requires? approval|auto-denied|permission check failed", detail, re.I):
         return f"{name} was denied permission to perform a required operation."
+    if provider == "agy" and detail == "authentication failed or timed out":
+        return "Gemini could not access its saved login. Check Antigravity sign-in on the machine running Relay."
     if re.search(r"\b(?:sign[ -]?in|log[ -]?in|logged[ -]in)\b|authenticat", detail, re.I):
         return f"{name} needs you to sign in before it can continue."
     if re.search(r"quota|usage limit|rate.?limit|insufficient credits|out of credits|credits depleted", detail, re.I):
@@ -1397,7 +1437,7 @@ class Controller:
         return "\n\n".join([initial, *(row["message"] for row in messages)])
 
     async def _invoke(self, provider: str, config: dict, request, cancel: asyncio.Event, *, task_id: str | None = None, conversation_id: str | None = None, session_key: str | None = None, review_evidence: ReviewEvidence | None = None):
-        from .providers import ProviderBlocked, ProviderMetadataError, ProviderSpec, invoke
+        from .providers import ProviderBlocked, ProviderError, ProviderMetadataError, ProviderSpec, invoke
         spec = ProviderSpec(provider=provider, **config["providers"][provider])
         callback = self.runner or invoke
         if task_id and request.role != "coordinator":
@@ -1485,7 +1525,23 @@ class Controller:
                     return await self._request_approval(provider, request.role, permission, task_id=task_id, conversation_id=conversation_id)
                 callbacks["on_permission"] = approve
             try:
-                result = await callback(spec, request, **callbacks)
+                try:
+                    result = await callback(spec, request, **callbacks)
+                except ProviderError as error:
+                    if not _gemini_auth_startup(error):
+                        raise
+                    delays = (3, 15, 60, 180, 300, 600, 900, 1200, 1200) if task_id else (2,)
+                    before = candidate(request.cwd) if task_id else None
+                    record_activity(self._active_calls[call_id], "Waiting for Gemini login access", now())
+                    self.store.event("provider.auth_wait", task_id=task_id, conversation_id=conversation_id,
+                                     data={"provider": provider, "role": request.role})
+                    if not await _gemini_available(spec.executable, cancel, delays):
+                        raise
+                    if before is not None:
+                        assert_unchanged(request.cwd, before)
+                    if review_evidence is not None:
+                        review_evidence.verify(request.cwd)
+                    result = await callback(spec, request, **callbacks)
             except ProviderMetadataError as error:
                 if not error.session_id or cancel.is_set():
                     raise
@@ -1920,7 +1976,7 @@ class Controller:
         failed_profile = self._worker_profile(task["config"], unit, provider, role) if unit else {}
         failed = [provider, failed_profile.get("model", ""), failed_profile.get("effort", "")]
         exhausted = unit.setdefault("exhausted_providers", []) if unit else []
-        if getattr(error, "quota_scope", None) == "provider" and provider not in exhausted:
+        if (wait_kind == "login" or getattr(error, "quota_scope", None) == "provider") and provider not in exhausted:
             exhausted.append(provider)
         if unit:
             if failed not in failures:
@@ -1929,6 +1985,8 @@ class Controller:
         if unit and provider and provider != task["config"]["roles"]["coordinator"]:
             try:
                 problem = "cannot safely exclude credit spending" if wait_kind == "billing" else "reached a usage limit"
+                if wait_kind == "login":
+                    problem = "cannot access its subscription login. Keep all pending reviewer corrections and use a signed-in alternative if permitted"
                 decision = await self._consult(task, unit, str(error), cancel, purpose=f"The {role} provider {provider} {problem}. Reroute only if an available subscription model preserves the required quality and strengths. Set quality_preserved true only with a reason; otherwise wait. Do not remove a required stage. Already unavailable in this cycle: " + encode(failures) + " Exhausted accounts: " + encode(exhausted) + ". Do not select another model on an exhausted account; replace it in every unfinished role where quality and owner policies permit.")
                 if decision["action"] == "reroute" and decision.get("quality_preserved") is True:
                     candidate_unit = copy.deepcopy(unit)
@@ -1949,6 +2007,8 @@ class Controller:
                         if role == "implementer":
                             candidate_unit["pending_candidate"] = None
                         candidate_unit["feedback"] = decision["message"]
+                        if wait_kind == "login" and unit.get("feedback"):
+                            candidate_unit["feedback"] = unit["feedback"] + "\n\n" + decision["message"]
                         self._save_unit(task["id"], task["unit_index"], candidate_unit)
                         self.store.update_task(task["id"], pending_action=None)
                         self._state(task["id"], "queued")
@@ -1957,6 +2017,8 @@ class Controller:
                 self.store.event("quota.route_unavailable", task_id=task["id"], data={"error": str(discussion_error)})
         retry_at, retry_kind = self._quota_retry_time(error, task["config"]["policy"])
         if cancel.is_set() or self._closing:
+            return False
+        if wait_kind == "login":
             return False
         if wait_kind == "billing":
             self.store.update_task(task["id"], pending_action={"kind": "billing", "provider": provider, "role": role, "reason": str(error), "retry_at": None})
@@ -2273,7 +2335,11 @@ class Controller:
             stage = task["status"]
             detail = str(error) or ("Controller stopped. Work and sessions were preserved." if self._closing else "Cancelled. Worktree and history were retained.")
             status = "interrupted" if self._closing else "cancelled" if cancel.is_set() or isinstance(error, asyncio.CancelledError) else "blocked"
-            if status == "blocked" and isinstance(error, ProviderError) and getattr(error, "billing_required", False):
+            if (status == "blocked" and isinstance(error, ProviderError) and getattr(error, "login_unavailable", False)
+                    and getattr(error, "role", "") == "implementer" and task["routing"].get("mode") == "adaptive"):
+                if await self._wait_or_switch(task, error, cancel, wait_kind="login"):
+                    return
+            elif status == "blocked" and isinstance(error, ProviderError) and getattr(error, "billing_required", False):
                 if await self._wait_or_switch(task, error, cancel, wait_kind="billing"):
                     return
             elif status == "blocked" and isinstance(error, ProviderError) and re.search(r"quota|usage limit|rate.?limit|insufficient credits|out of credits|credits depleted", detail, re.I):
@@ -2290,6 +2356,10 @@ class Controller:
                     self._message(task["conversation_id"], "system", "Paused. " + detail, status)
                 return
             self._state(task_id, status, detail[:10000])
+            if status == "blocked" and isinstance(error, ProviderError) and _gemini_auth_startup(error):
+                if task["conversation_id"]:
+                    self._message(task["conversation_id"], "system", _provider_problem(detail, "agy") + " Work is saved.", status)
+                return
             if status == "blocked" and isinstance(error, DissectTimeout):
                 # The worker's last report predates this failure and can include
                 # checks that have since passed. Report the actual blocker once.

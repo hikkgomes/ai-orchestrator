@@ -571,7 +571,9 @@ async def _auth_preflight(spec: ProviderSpec, cwd: Path, env: dict[str, str], ca
             except (ValueError, AttributeError):
                 authenticated = False
         if not authenticated:
-            raise ProviderBlocked(f"{spec.provider} must be signed in through its own subscription login. No API billing fallback was attempted.", provider=spec.provider, exit_code=process.returncode)
+            error = ProviderBlocked(f"{spec.provider} must be signed in through its own subscription login. No API billing fallback was attempted.", provider=spec.provider, exit_code=process.returncode)
+            error.login_unavailable = True
+            raise error
     finally:
         if process.returncode is None:
             await _stop_group(process)

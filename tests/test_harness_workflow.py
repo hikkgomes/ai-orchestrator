@@ -1349,3 +1349,89 @@ def test_progress_enquiry_preserves_live_approval(tmp_path):
         finally:
             await controller.close()
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("case", ["recovered", "spent", "unavailable", "twice", "progress"])
+def test_gemini_retries_only_empty_auth_failure_once(tmp_path, monkeypatch, case):
+    from ai_orchestrator.harness import controller as module
+    from ai_orchestrator.harness.providers import ProviderError
+    calls, probes = [], []
+
+    async def probe(executable, cancel, delays):
+        probes.append(delays)
+        return case != "unavailable"
+
+    async def runner(spec, request, **kwargs):
+        calls.append(request)
+        if len(calls) == 1 or case == "twice":
+            detail = "authentication failed or timed out"
+            events = [{"event": "result", "result": {
+                "status": "ERROR", "response": "", "conversation_id": "", "error": detail,
+                "num_turns": 0, "usage": {"total_tokens": int(case == "spent")},
+            }}]
+            if case == "progress":
+                events.insert(0, {"event": "step_update"})
+            raise ProviderError(detail, provider="agy", raw_events=events)
+        (request.cwd / "README.md").write_text("Updated.")
+        return result(spec, request, {"status": "complete", "summary": "Done.", "issues": []})
+
+    async def scenario():
+        monkeypatch.setattr(module, "_gemini_available", probe)
+        controller, project = await setup(tmp_path, runner)
+        try:
+            task = await controller.start_task(project["id"], "Update README.",
+                [{"title": "README", "implementer": "agy", "reviewers": []}])
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == ("ready" if case == "recovered" else "blocked"), saved["error"]
+            assert len(probes) == (0 if case in {"spent", "progress"} else 1)
+            assert len(calls) == (2 if case in {"recovered", "twice"} else 1)
+            assert calls[0] is calls[-1]
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+def test_gemini_login_probe_stops_on_cancel(monkeypatch):
+    from ai_orchestrator.harness import controller as module
+    async def scenario():
+        cancel = asyncio.Event()
+        cancel.set()
+        with pytest.raises(asyncio.CancelledError):
+            await module._gemini_available("unavailable", cancel, (60,))
+    asyncio.run(scenario())
+
+
+def test_missing_worker_login_allows_adaptive_replacement_with_review(tmp_path):
+    visits = []
+    async def runner(spec, request, **kwargs):
+        visits.append((spec.provider, request.role))
+        if request.role == "coordinator":
+            assert "subscription login" in request.prompt
+            return result(spec, request, decision("Use Gemini for this edit.", "reroute",
+                          implementer="agy", quality_preserved=True))
+        if request.role == "implementer":
+            if spec.provider == "claude":
+                error = ProviderBlocked("Login unavailable", provider="claude")
+                error.login_unavailable = True
+                raise error
+            (request.cwd / "README.md").write_text("Updated.")
+            return result(spec, request, {"status": "complete", "summary": "Updated.", "issues": []})
+        return result(spec, request, approved(request))
+
+    async def scenario():
+        controller, project = await setup(tmp_path, runner)
+        try:
+            config = controller._configuration(Path(project["path"]))
+            for profile in config["model_catalogue"]["providers"].values():
+                profile["models"][0]["availability"] = "available"
+            task = await controller.start_task(project["id"], "Update README.",
+                [{"title": "README", "implementer": "claude", "reviewers": ["codex"]}], _config_snapshot=config)
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == "ready", saved["error"]
+            assert visits == [("claude", "implementer"), ("agy", "coordinator"),
+                              ("agy", "implementer"), ("codex", "reviewer")]
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
