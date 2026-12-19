@@ -185,6 +185,136 @@ def test_failed_checks_prevent_review(tmp_path, repository):
     run(scenario())
 
 
+def test_discovery_retry_rechecks_saved_candidate_and_requires_full_snapshot(tmp_path, repository):
+    (repository / "Makefile").write_text("check:\n\t@exit 1\n")
+    async def scenario():
+        worker = Worker()
+        controller, project = await setup(tmp_path, repository, worker)
+        controller.config_path.write_text("[policy]\nmax_repairs=0\n[validation]\ndiscover=true\n")
+        try:
+            units = [{"title": "Core"}, {"title": "Platform", "files": ["platform/","change-2.txt"]},
+                     {"title": "Docs", "checks": []}]
+            task = await controller.start_task(project["id"], "Implement all", units=units)
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == "blocked" and worker.implementations == 1
+            failed = saved["receipts"][-1]
+            assert failed["kind"] == "validation" and failed["status"] == "failed"
+
+            profile = tmp_path / "host.toml"
+            command = [sys.executable, "-c", "from pathlib import Path; assert Path('change-2.txt').exists()"]
+            profile.write_text(f'directory={json.dumps(str(tmp_path))}\nargv={json.dumps(command)}\n')
+            runner = [sys.executable, "-m", "ai_orchestrator.harness.snapshot_check", str(profile)]
+            focus = [sys.executable, "-c", "from pathlib import Path; assert Path('change-1.txt').exists()"]
+            (controller.data_dir / "validation.toml").write_text(
+                f'[[routes]]\nproject={json.dumps(project["path"])}\nargv=["make","check"]\n'
+                f'environment="test-host"\nbefore_scope="platform"\nfocused_argv={json.dumps(focus)}\n'
+                f'runner={json.dumps(runner)}\n')
+            await controller.resume_task(task["id"])
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == "ready", saved["receipts"][-1]
+            assert worker.implementations == 3
+            checks = [r for r in saved["receipts"] if r["kind"] == "validation" and r["status"] == "passed"]
+            assert [r["details"]["environment"] for r in checks] == ["local", "test-host", "test-host"]
+            assert checks[0]["fingerprint"] == failed["fingerprint"] and checks[0]["details"]["argv"] == focus
+            assert all("Relay verified tree " + r["fingerprint"] in r["details"]["stdout"] for r in checks[1:])
+            assert len([r for r in saved["receipts"] if r["kind"] == "review"]) == 3
+            assert (await controller.integrate_task(task["id"]))["status"] == "integrated"
+        finally:
+            await controller.close()
+    run(scenario())
+
+
+def test_check_routes_preserve_owner_commands_and_fail_closed(tmp_path, repository):
+    from ai_orchestrator.harness.validation import routes, route_checks, runner_for
+    config = load_config(None)
+    (repository / "Cargo.toml").write_text("[workspace]\n")
+    original = discover_checks(repository, config)[0]
+    profile = (f'[[routes]]\nproject={json.dumps(str(repository))}\nargv=["cargo","check"]\n'
+               'environment="linux"\nbefore_scope="platform"\nfocused_argv=["cargo","check","-p","core"]\n'
+               'runner=["/usr/bin/false"]\n')
+    (repository / "validation.toml").write_text(profile)
+    assert not routes(tmp_path, str(repository))
+    (tmp_path / "validation.toml").write_text(profile)
+    assert not routes(tmp_path, str(tmp_path))
+    approved = routes(tmp_path, str(repository))
+    config["validation"]["checks"] = [original.copy()]
+    unit = {"status": "pending", "files": [], "checks": [original.copy()]}
+    task = {"units": [unit], "unit_index": 0, "config": config}
+    assert not route_checks(task, approved) and unit["checks"] == [original]
+    config["validation"]["checks"] = []
+    assert route_checks(task, approved) == [0]
+    selected = unit["checks"][0]
+    assert selected["environment"] == "linux" and selected["argv"] == original["argv"]
+    assert runner_for(selected, approved) == ["/usr/bin/false"]
+    with pytest.raises(ConfigError):
+        runner_for(selected, {})
+    with pytest.raises(ConfigError):
+        runner_for(dict(selected, argv=["other"]), approved)
+
+
+def test_host_refuses_wrong_candidate_or_changed_launcher(tmp_path, repository):
+    from ai_orchestrator.harness.snapshot_check import run as validate
+    from ai_orchestrator.harness.validation import snapshot
+    (repository / "extra").write_text("ignored working copy")
+    tree = git(repository, "rev-parse", "HEAD^{tree}").decode().strip()
+    marker = tmp_path / "called"
+    profile = {"directory": str(tmp_path), "argv": [sys.executable, "-c",
+               f"from pathlib import Path; assert not Path('extra').exists(); Path({str(marker)!r}).touch()"]}
+    with snapshot(repository, tree) as stream, pytest.raises(ConfigError, match="differs"):
+        validate(profile, "0" * 40, stream)
+    with snapshot(repository, tree) as stream, pytest.raises(ConfigError, match="launcher changed"):
+        validate(dict(profile, pins={"README.md": "0"*40}), tree, stream)
+    assert not marker.exists()
+    with snapshot(repository, tree) as stream:
+        assert validate(profile, tree, stream) == 0
+    assert marker.exists()
+    assert not list(tmp_path.glob("relay-check-*"))
+
+
+def test_host_route_promotes_only_an_exact_check_and_requires_a_receipt(tmp_path, repository):
+    async def scenario():
+        worker = Worker()
+        controller, project = await setup(tmp_path, repository, worker)
+        try:
+            (controller.data_dir / "validation.toml").write_text(
+                f'[[routes]]\nproject={json.dumps(project["path"])}\nargv=["cargo","clippy"]\n'
+                'environment="linux"\nrunner=["/usr/bin/true"]\n')
+            checks = [{"argv": ["cargo", "clippy"], "timeout_seconds": 19}, {"argv": ["cargo", "test"]}]
+            task = await controller.start_task(project["id"], "Review the change", units=[{"title":"Code", "checks":checks}])
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == "blocked"
+            unit = saved["units"][0]
+            assert [c["argv"] for c in unit["worker_checks"]] == [["cargo", "test"]]
+            assert unit["checks"][0]["timeout_seconds"] == 19
+            result = next(r["details"] for r in saved["receipts"] if r["kind"] == "validation")
+            assert result["process_exit_code"] == 0 and result["exit_code"] != 0
+            assert "did not confirm" in result["output_assertions"][0]
+            assert not any(req.role == "reviewer" for _, req in worker.calls)
+        finally:
+            await controller.close()
+    run(scenario())
+
+
+def test_unchanged_failed_check_consults_on_second_failure_despite_timestamps(tmp_path, repository):
+    async def same_edit(spec, request, kwargs, count):
+        (request.cwd / "change").write_text("same candidate")
+    async def scenario():
+        worker = Worker(implementer=same_edit)
+        controller, project = await setup(tmp_path, repository, worker, repairs=5,
+                                          checks=[[sys.executable, "-c", "raise SystemExit(2)"]])
+        try:
+            task = await controller.start_task(project["id"], "Make change")
+            await controller.wait_idle()
+            assert controller.task(task["id"])["status"] == "blocked"
+            assert [req.role for _, req in worker.calls] == ["implementer", "implementer", "coordinator"]
+        finally:
+            await controller.close()
+    run(scenario())
+
+
 def test_validation_mutation_does_not_get_accepted(tmp_path, repository):
     async def scenario():
         runner = Worker()

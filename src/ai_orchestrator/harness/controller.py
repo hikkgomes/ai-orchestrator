@@ -28,6 +28,7 @@ from .providers import brief_planner, native_usage
 from .model_catalogue import ModelCatalogue
 from .routing import select_route
 from .store import Store, encode, identifier, now
+from .validation import route_checks, routes, runner_for, snapshot
 from .workspaces import Candidate, TaskHistoryError, WorkspaceError, apply_working_changes, assert_unchanged, candidate, check_task_history, commit, create_worktree, diff, ensure_clean, git, reconcile_tree, resolve_project, snapshot_commit
 
 
@@ -1240,7 +1241,7 @@ class Controller:
         index = len(task["units"]) - 1
         self.store.event("integration.reconciling", task_id=task["id"], data={"worktree": str(root), "source_head": state.head})
         for check in checks:
-            outcome = await self._check(task["id"], index, root, check, cancel)
+            outcome = await self._check(task["id"], index, root, check, cancel, expected.fingerprint)
             self.store.receipt(task["id"], index, "integration-validation", "passed" if outcome["exit_code"] == 0 else "failed",
                                fingerprint=expected.fingerprint, details=outcome)
             assert_unchanged(root, expected)
@@ -1566,6 +1567,7 @@ class Controller:
                     "role_defaults": knowledge["preferences"], "policy": config["routing"],
                     "models": [{"provider": profile["provider"], "status": profile["catalogue_status"], "message": profile["catalogue_message"], "models": profile["model_options"]} for profile in conversation_options(config, conversation["provider"])["profiles"]],
                     "checks": discover_checks(root, config) if project else [],
+                    "mandatory_checks": config["validation"]["checks"],
                     "tasks": current_tasks, "max_units": config["policy"]["max_units"],
                     "attachments": message.get("attachments", []),
                 }
@@ -1578,6 +1580,8 @@ class Controller:
                     "Planning and review may be omitted for suitable work, not to bypass required evidence. Explicit session/message choices win. Reuse relevant native sessions; brief-only Astra planning is separate from repository review. "
                     "Ensure unresolved work continues; a model claiming completion is not acceptance. "
                     f"{GIT_OWNERSHIP} {REPLY_GUIDANCE} "
+                    "Choose suitable development checks for each increment. Distinguish auto-discovered suggestions from mandatory_checks. "
+                    "Resolve routine tooling and host choices using authorised project resources. Keep combined checks at the appropriate integration checkpoint. "
                     "For a standalone read-only code review or audit, choose action=review and review_scope=diff for changed code or full for existing/whole-repository code. "
                     "For local uncommitted changes only set review_base=HEAD; for a specified branch or commit use that ref. "
                     "Relay will prepare the correct Dissect evidence before you review; do not investigate or present review findings before that action. "
@@ -1761,8 +1765,10 @@ class Controller:
         purpose += "\n" + GIT_OWNERSHIP + " If user input is essential, ask the specific question briefly and explain why it matters."
         if unit.get("recovery_receipt"):
             purpose += " Relay already saved the worker's commits and restored the review baseline. Continue with the remaining work."
+        purpose += " Distinguish discovered checks from owner requirements. Resolve routine validation choices within the approved scope. Never ask the user to debug the controller or approve a weaker check."
         context = {
             "goal": task["goal"], "unit": unit["instructions"], "purpose": purpose,
+            "checks": unit.get("checks", []), "mandatory_checks": config["validation"]["checks"],
             "accepted_plan": unit.get("plan"),
             "original_request": ((task.get("routing") or {}).get("source_message") or {}).get("content"),
             "route": {key: unit.get(key) for key in ("planner", "implementer", "required_reviewers", "provider_profiles", "role_profiles")},
@@ -1975,6 +1981,32 @@ class Controller:
                 task["id"], index, "history", "recovered", fingerprint=recovery["fingerprint"], details=recovery)
             self._save_unit(task["id"], index, unit)
 
+    def _route_validation(self, task: dict, project: dict, root: Path) -> None:
+        changed = route_checks(task, routes(self.data_dir, project["path"]))
+        if not changed:
+            return
+        index = task["unit_index"]
+        if index in changed:
+            # A paused validation may have an exact completed candidate already.
+            # Only retry that check, never discard review feedback or steering.
+            unit = task["units"][index]
+            latest = self.store.one("SELECT * FROM receipts WHERE task_id=? AND unit_index=? ORDER BY id DESC LIMIT 1",
+                                    (task["id"], index))
+            result = unit.get("implementation_result") or {}
+            if (latest and latest["kind"] == "validation" and latest["status"] == "failed"
+                    and result.get("status") == "complete" and not result.get("issues")
+                    and unit.get("feedback") == "Validation result:\n" + encode(latest["details"])
+                    and any(c.get("focused_for", c["argv"]) == latest["details"]["argv"]
+                            for c in unit["checks"] if "route" in c or "focused_for" in c)):
+                current = candidate(root)
+                steering = self.store.one("SELECT COALESCE(MAX(id),0) AS value FROM steering WHERE task_id=?",
+                                          (task["id"],))["value"]
+                if current.fingerprint == latest["fingerprint"] and steering == latest["details"].get("steering_version", 0):
+                    unit.update(pending_candidate={"fingerprint": current.fingerprint, "head": current.head,
+                                                   "files": current.files}, feedback="")
+        self.store.update_task(task["id"], units=task["units"])
+        self.store.event("validation.routed", task_id=task["id"], data={"units": changed})
+
     async def _run(self, task_id: str, cancel: asyncio.Event):
         from .providers import ProviderError, ProviderRequest
         try:
@@ -1992,6 +2024,7 @@ class Controller:
                 root = Path(task["worktree"])
                 if not root.is_dir():
                     raise ControllerError("The preserved task worktree is missing.")
+                self._route_validation(task, project, root)
                 for index in range(task["unit_index"], len(task["units"])):
                     self.store.update_task(task_id, unit_index=index)
                     task = self._task(task_id)
@@ -2027,6 +2060,13 @@ class Controller:
                             if steering and (not session_id or unit.get("steering_version") != steering_version):
                                 prompt += "\n\nUser instructions:\n" + steering
                             prompt += "\n\nComplete every assigned requirement. Follow the accepted plan and project rules; propose material deviations to Neon rather than implementing them. Do not add unsolicited features, alter unrelated files, weaken tests, or declare completion with unresolved issues."
+                            routed = [{"argv": c["argv"], "environment": c["environment"]}
+                                      for c in unit["checks"] if c.get("route")]
+                            if routed:
+                                prompt += ("\n\nRelay runs these checks on the validation host after your reply. "
+                                           "Fix reported source errors within this increment. Leave host-specific builds to Relay. "
+                                           "Do not add portability stubs or ask the user to select a host. "
+                                           "Report any separate outstanding requirements accurately.\n" + encode(routed))
                             if unit.get("worker_checks"):
                                 prompt += "\n\nRun these task-specific checks with your native tools, respecting permissions and project requirements. Report the actual commands and results; fix failures within scope, and identify any checks you could not run:\n" + encode(unit["worker_checks"])
                             unit.update(attempts=attempt + 1, steering_version=steering_version)
@@ -2097,6 +2137,7 @@ class Controller:
                                 continue
                         self._save_unit(task_id, index, unit)
                         feedbacks: list[str] = []
+                        failures = []
                         self._state(task_id, "validating")
                         evidence_after = unit.get("recovery_receipt", 0)
                         if config["policy"]["require_checks"] and not unit["checks"]:
@@ -2104,14 +2145,19 @@ class Controller:
                         if not unit["checks"]:
                             self.store.receipt(task_id, index, "validation", "not_configured", fingerprint=expected.fingerprint, details={"environment": "local", "message": "No automated check configured.", "steering_version": steering_version})
                         for check in unit["checks"]:
+                            if check.get("route") and any(f[0].get("environment") == check["environment"] for f in failures):
+                                # Repair the first failing build before starting another expensive
+                                # check on the same host. All must pass before review.
+                                continue
                             previous_checks = self.store.all("SELECT * FROM receipts WHERE task_id=? AND unit_index=? AND kind='validation' AND fingerprint=? AND status='passed' AND id>? ORDER BY id DESC", (task_id, index, expected.fingerprint, evidence_after))
                             if any(receipt["details"].get("steering_version", 0) == steering_version and all(receipt["details"].get(key) == value for key, value in check.items()) for receipt in previous_checks):
                                 continue
-                            outcome = await self._check(task_id, index, root, check, cancel)
+                            outcome = await self._check(task_id, index, root, check, cancel, expected.fingerprint)
                             outcome["steering_version"] = steering_version
                             self.store.receipt(task_id, index, "validation", "passed" if outcome["exit_code"] == 0 else "failed", fingerprint=expected.fingerprint, details=outcome)
                             if outcome["exit_code"]:
                                 feedbacks.append("Validation result:\n" + encode(outcome))
+                                failures.append([check, outcome["exit_code"], outcome.get("output_assertions")])
                             try:
                                 assert_unchanged(root, expected)
                             except WorkspaceError as error:
@@ -2139,6 +2185,8 @@ class Controller:
                                 review_prompt = _reply(implementation_result) + "\n\nReview the implementation."
                                 if evidence_after:
                                     review_prompt += " Relay saved the worker's commits separately. Review all current edits against HEAD, including staged changes."
+                                if any(c.get("focused_for") for c in unit["checks"]):
+                                    review_prompt += " This increment has a focused development check. Full validation remains mandatory on later increments. Assess the current scope and report actual defects."
                                 if not session_id:
                                     review_prompt += "\n\nGoal:\n" + task["goal"] + "\n\n" + unit["instructions"]
                                 if not session_id and unit.get("plan") and not unit.get("independent_review"):
@@ -2177,7 +2225,8 @@ class Controller:
                                     unit["reply_to"] = {"provider": reviewer, "role": "reviewer"}
                         if feedbacks:
                             feedback = "\n\n".join(feedbacks)
-                            marker = encode([expected.fingerprint, feedback])
+                            # Timestamps, progress bars and compiler timings change on every retry.
+                            marker = encode([expected.fingerprint, steering_version, failures or feedback])
                             repeated = marker == unit.get("last_correction")
                             interval = max(1, config["policy"]["max_repairs"] + 1)
                             unit.update(feedback=feedback, pending_candidate=None, last_correction=marker)
@@ -2339,18 +2388,33 @@ class Controller:
                     return True
                 return False
 
-    async def _check(self, task_id: str, index: int, root: Path, check: dict, cancel: asyncio.Event) -> dict:
+    async def _check(self, task_id: str, index: int, root: Path, check: dict, cancel: asyncio.Event, tree: str) -> dict:
         check_root = (root / check["cwd"]).resolve()
         if not check_root.is_relative_to(root.resolve()) or not check_root.is_dir():
             raise ControllerError("Validation directory is outside the worktree or does not exist.")
         env = {key: value for key, value in os.environ.items() if key in {"PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR", "SYSTEMROOT"}}
         env["CI"] = "1"
-        env["PYTHONPATH"] = os.pathsep.join([str(root / "src"), str(root)])
+        command = check["argv"]
+        stream = None
+        if check.get("route"):
+            project = self._project(self._task(task_id)["project_id"])
+            command = [*runner_for(check, routes(self.data_dir, project["path"])), tree]
+            check_root = self.data_dir
+            if command[0] == "/usr/bin/ssh" and "SSH_AUTH_SOCK" in os.environ:
+                env["SSH_AUTH_SOCK"] = os.environ["SSH_AUTH_SOCK"]
+            stream = await asyncio.to_thread(snapshot, root, tree)
+        else:
+            env["PYTHONPATH"] = os.pathsep.join([str(root / "src"), str(root)])
         started = now()
         try:
-            process = await asyncio.create_subprocess_exec(*check["argv"], cwd=check_root, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=os.name != "nt")
+            if cancel.is_set():
+                raise asyncio.CancelledError
+            process = await asyncio.create_subprocess_exec(*command, cwd=check_root, env=env, stdin=stream, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=os.name != "nt")
         except OSError as error:
             return {**check, "exit_code": 127, "stdout": "", "stderr": str(error), "started_at": started, "finished_at": now()}
+        finally:
+            if stream is not None:
+                stream.close()
         self.store.event("process.started", task_id=task_id, data={"pid": process.pid, "pgid": process.pid, "start": _process_start(process.pid), "provider": "validation"})
         async def collect(reader):
             tail = bytearray()
@@ -2389,6 +2453,8 @@ class Controller:
             if timed_out:
                 stderr += "\nValidation timed out."
             output_errors = []
+            if check.get("route") and process.returncode == 0 and "Relay verified tree " + tree not in stdout.splitlines():
+                output_errors.append("The validation host did not confirm the requested Git tree.")
             if check.get("expect_stdout") and not re.search(check["expect_stdout"], stdout):
                 output_errors.append("Expected validation output was not observed.")
             if check.get("reject_output") and re.search(check["reject_output"], stdout + "\n" + stderr):
