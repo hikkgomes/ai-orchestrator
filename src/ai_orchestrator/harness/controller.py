@@ -23,7 +23,7 @@ from .activity import activity_age, activity_event, progress_enquiry, record_act
 from .config import ConfigError, authorised_check, discover_checks, instructions, load_config, validate_check
 from .chat_settings import conversation_options, effective_config, human_title, model_options, unit_profiles, validate_settings
 from .knowledge import Knowledge
-from .dissect import Dissect, DissectError, ReviewEvidence
+from .dissect import Dissect, DissectError, DissectTimeout, ReviewEvidence
 from .providers import brief_planner, native_usage
 from .model_catalogue import ModelCatalogue
 from .routing import select_route
@@ -1374,7 +1374,12 @@ class Controller:
             raise ControllerError("Dissect evidence collection is not configured.")
         self.store.event("review.evidence_preparing", task_id=task_id, conversation_id=conversation_id,
                          data={"skill": "dissect-" + mode})
-        evidence = await self.dissect.collect(root, owner, intent, cancel, mode=mode, base=base)
+
+        def retry(seconds: int) -> None:
+            self.store.event("review.evidence_retry", task_id=task_id, conversation_id=conversation_id,
+                             data={"skill": "dissect-" + mode, "reason": "timeout", "timeout_seconds": seconds})
+
+        evidence = await self.dissect.collect(root, owner, intent, cancel, mode=mode, base=base, on_retry=retry)
         if task_id:
             task = self._task(task_id)
             self.store.receipt(task_id, min(task["unit_index"], len(task["units"]) - 1),
@@ -2285,6 +2290,14 @@ class Controller:
                     self._message(task["conversation_id"], "system", "Paused. " + detail, status)
                 return
             self._state(task_id, status, detail[:10000])
+            if status == "blocked" and isinstance(error, DissectTimeout):
+                # The worker's last report predates this failure and can include
+                # checks that have since passed. Report the actual blocker once.
+                if task["conversation_id"]:
+                    reason = "Dissect timed out twice" if error.retried else "Dissect reached its time limit"
+                    notice = f"{reason} while preparing the review. Your changes are saved. See Details for the time limit."
+                    self._message(task["conversation_id"], "system", notice, status)
+                return
             if not self._closing and status in {"blocked", "waiting_for_quota", "waiting_for_approval"} and task["conversation_id"]:
                 conversation = self.conversation(task["conversation_id"])
                 saved = self.task(task_id)

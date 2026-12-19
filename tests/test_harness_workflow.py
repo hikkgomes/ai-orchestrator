@@ -940,22 +940,33 @@ def test_account_exhaustion_does_not_invoke_another_model_for_later_role(tmp_pat
     asyncio.run(scenario())
 
 
-def fixture_dissect(tmp_path, data_dir):
+def fixture_dissect(tmp_path, data_dir, failure=None):
     """Use a real subprocess and Git snapshots, without depending on host skills."""
     from ai_orchestrator.harness.dissect import Dissect
     skills = tmp_path / "skills"
     script = """
-import argparse, json, os, subprocess
+import argparse, json, os, subprocess, sys
 from pathlib import Path
 parser = argparse.ArgumentParser()
 for name in ('root', 'mode', 'base', 'intent-file', 'output', 'caller-pid'):
     parser.add_argument('--' + name, required=True)
+parser.add_argument('--timeout', type=int)
 a = parser.parse_args()
 assert 'AI_REVIEW_APPROVED_PLANS' not in os.environ
 head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=a.root, text=True).strip()
 counter = Path(__file__).parent.parent / 'calls.txt'
 with counter.open('a') as f:
     f.write(a.mode + '\\n')
+if failure and (a.timeout is None or failure == 'always'):
+    Path(a.output).write_text('partial')
+    if failure == 'stage':
+        subprocess.check_call(['git', 'add', 'README.md'], cwd=a.root)
+    if failure == 'unrelated':
+        sys.exit(124)
+    print(f'review context construction exceeded {a.timeout or 300} seconds', file=sys.stderr)
+    sys.exit(124)
+if failure:
+    assert a.timeout == 900 and not Path(a.output).exists()
 Path(a.output).write_text(json.dumps({
     'schema_version': '1.2', 'mode': a.mode,
     'scope': {'head': head, 'base': a.base, 'files': ['README.md']},
@@ -972,7 +983,7 @@ Path(a.output).write_text(json.dumps({
         (skill / "scripts").mkdir()
         (skill / "SKILL.md").write_text("Installed " + mode + " skill.")
         (skill / "reference/review-workflow.md").write_text("Verify the evidence.")
-        (skill / "scripts/build_review_context.py").write_text(script)
+        (skill / "scripts/build_review_context.py").write_text(f"failure = {failure!r}\n" + script)
     return Dissect(data_dir, (skills,))
 
 
@@ -1015,10 +1026,13 @@ def test_dissect_cache_binds_scope_revision_index_intent_and_skill(tmp_path):
     asyncio.run(scenario())
 
 
-def test_dissect_prepares_once_for_multiple_reviewers_and_records_receipts(tmp_path):
+@pytest.mark.parametrize("failure", [None, "once"])
+def test_dissect_prepares_once_for_multiple_reviewers_and_records_receipts(tmp_path, failure):
     reviews = []
+    workers = []
     async def runner(spec, request, **kwargs):
         if request.role == "implementer":
+            workers.append(request)
             (request.cwd / "README.md").write_text("Improved.")
             return result(spec, request, {"status": "complete", "summary": "Implemented.", "issues": []})
         assert request.role == "reviewer"
@@ -1034,7 +1048,7 @@ def test_dissect_prepares_once_for_multiple_reviewers_and_records_receipts(tmp_p
         return result(spec, request, approved(request))
     async def scenario():
         controller, project = await setup(tmp_path, runner)
-        controller.dissect = fixture_dissect(tmp_path, controller.data_dir)
+        controller.dissect = fixture_dissect(tmp_path, controller.data_dir, failure)
         try:
             task = await controller.start_task(project["id"], "Update README as requested.",
                 [{"title": "README", "implementer": "claude", "reviewers": ["codex", "agy"]}])
@@ -1046,7 +1060,58 @@ def test_dissect_prepares_once_for_multiple_reviewers_and_records_receipts(tmp_p
             assert len(receipts) == 2
             assert all(row["details"]["dissect"]["skill"] == "dissect-diff" for row in receipts)
             assert receipts[0]["details"]["dissect"]["sha256"] == receipts[1]["details"]["dissect"]["sha256"]
-            assert (controller.dissect.skill("diff") / "calls.txt").read_text().splitlines() == ["diff"]
+            assert len(workers) == 1
+            retries = controller.store.all("SELECT * FROM events WHERE task_id=? AND type='review.evidence_retry'", (task["id"],))
+            assert len(retries) == (1 if failure else 0)
+            assert (controller.dissect.skill("diff") / "calls.txt").read_text().splitlines() == ["diff"] * (2 if failure else 1)
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("failure", ["unrelated", "configured", "stage", "cancel"])
+def test_dissect_timeout_respects_limits_index_other_failures_and_cancellation(tmp_path, failure):
+    from ai_orchestrator.harness.dissect import DissectError
+    async def scenario():
+        root = repo(tmp_path / "project")
+        (root / "README.md").write_text("Updated.\n")
+        if failure == "configured":
+            (root / ".ai-review").mkdir()
+            (root / ".ai-review/local.json").write_text(json.dumps({
+                "review_options": {"analysis_limits": {"context_timeout_seconds": 300}},
+            }))
+        dissect = fixture_dissect(tmp_path, tmp_path / "data", failure)
+        cancel = asyncio.Event()
+        with pytest.raises(asyncio.CancelledError if failure == "cancel" else DissectError) as raised:
+            await dissect.collect(root, "owner", "Review", cancel, base="HEAD",
+                                  on_retry=(lambda _: cancel.set()) if failure == "cancel" else None)
+        if failure == "stage":
+            assert "index" in str(raised.value)
+        assert (dissect.skill("diff") / "calls.txt").read_text().splitlines() == ["diff"]
+        assert not list((tmp_path / "data").rglob("context.json"))
+    asyncio.run(scenario())
+
+
+def test_second_dissect_timeout_keeps_candidate_and_reports_once(tmp_path):
+    async def runner(spec, request, **kwargs):
+        assert request.role == "implementer"
+        (request.cwd / "README.md").write_text("Improved.")
+        return result(spec, request, {"status": "complete", "summary": "Implemented.", "issues": []})
+    async def scenario():
+        controller, project = await setup(tmp_path, runner)
+        controller.dissect = fixture_dissect(tmp_path, controller.data_dir, "always")
+        try:
+            chat = controller.create_conversation(project["id"])
+            task = await controller.start_task(project["id"], "Update README.",
+                [{"title": "README", "implementer": "claude", "reviewers": ["codex"]}], conversation_id=chat["id"])
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == "blocked" and "exceeded 900 seconds" in saved["error"]
+            assert saved["units"][0]["pending_candidate"]["fingerprint"] == candidate(Path(saved["worktree"])).fingerprint
+            assert not any(row["kind"] in {"dissect", "review", "commit"} for row in saved["receipts"])
+            assert (controller.dissect.skill("diff") / "calls.txt").read_text().splitlines() == ["diff", "diff"]
+            notices = controller.conversation(chat["id"])["messages"]
+            assert len(notices) == 1 and "timed out twice" in notices[0]["content"]
         finally:
             await controller.close()
     asyncio.run(scenario())

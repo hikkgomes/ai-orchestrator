@@ -7,9 +7,11 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,6 +22,25 @@ from .workspaces import Candidate, assert_unchanged, candidate, git
 
 class DissectError(RuntimeError):
     pass
+
+
+class DissectTimeout(DissectError):
+    def __init__(self, detail: str, seconds: float, retried: bool):
+        super().__init__(detail)
+        self.seconds = seconds
+        self.retried = retried
+
+
+def _uses_default_timeout(root: Path) -> bool:
+    # Even a project limit equal to the current default is an explicit choice.
+    try:
+        config = json.loads((root / ".ai-review" / "local.json").read_text(encoding="utf-8"))
+        limits = config.get("review_options", {}).get("analysis_limits", {})
+        return isinstance(limits, dict) and "context_timeout_seconds" not in limits
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def _digest(value: bytes) -> str:
@@ -131,14 +152,16 @@ class Dissect:
         raise DissectError(f"Install the {name} skill on this execution host before reviewing. No review was accepted without Dissect.")
 
     async def collect(self, root: Path, owner: str, intent: str, cancel: asyncio.Event,
-                      *, mode: str = "diff", base: str | None = None) -> ReviewEvidence:
+                      *, mode: str = "diff", base: str | None = None,
+                      on_retry: Callable[[int], None] | None = None) -> ReviewEvidence:
         skill = self.skill(mode)
         root = root.resolve()
         before = candidate(root)
         index = _index(root)
         resolved_base = _base(root, base) if mode == "diff" else ""
+        installation = _installation(skill)
         key = _digest(encode([str(root), before.head, before.fingerprint, index, mode,
-                              resolved_base, _digest(intent.encode()), str(skill), _installation(skill)]).encode())
+                              resolved_base, _digest(intent.encode()), str(skill), installation]).encode())
         directory = self.data_dir / "review-evidence" / owner / key
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = directory / "context.json"
@@ -153,7 +176,22 @@ class Dissect:
             except (OSError, ValueError, DissectError):
                 cached = False
         if not cached:
-            await self._build(skill, root, directory, intent, mode, resolved_base, cancel)
+            try:
+                await self._build(skill, root, directory, intent, mode, resolved_base, cancel)
+            except DissectTimeout as error:
+                if cancel.is_set():
+                    raise asyncio.CancelledError
+                if error.seconds != 300 or not _uses_default_timeout(root):
+                    raise
+                # Retry only the local builder, with a new private output and
+                # the same candidate. Never replay a worker or accept a partial report.
+                assert_unchanged(root, before)
+                if _index(root) != index or _installation(skill) != installation:
+                    raise DissectError("The Git index or Dissect installation changed before review. Collect fresh evidence.")
+                retry_seconds = 900
+                if on_retry:
+                    on_retry(retry_seconds)
+                await self._build(skill, root, directory, intent, mode, resolved_base, cancel, timeout=retry_seconds)
             raw = path.read_bytes()
             payload = self._validate(raw, mode, before, resolved_base)
             assert_unchanged(root, before)
@@ -199,7 +237,7 @@ class Dissect:
 
     @staticmethod
     async def _build(skill: Path, root: Path, directory: Path, intent: str,
-                     mode: str, base: str, cancel: asyncio.Event) -> None:
+                     mode: str, base: str, cancel: asyncio.Event, *, timeout: int | None = None) -> None:
         if cancel.is_set():
             raise asyncio.CancelledError
         # The core context builder already performs the deterministic scans.
@@ -214,6 +252,8 @@ class Dissect:
             args = [sys.executable, str(skill / "scripts" / "build_review_context.py"),
                     "--root", str(root), "--mode", mode, "--base", base,
                     "--intent-file", str(intent_file), "--output", str(output)]
+            if timeout is not None:
+                args.extend(["--timeout", str(timeout)])
             # The supervisor monitors its immediate caller and stops its own
             # worker group when that caller exits, including cancellation.
             wrapper = "import os,subprocess,sys; sys.exit(subprocess.call(sys.argv[1:]+['--caller-pid',str(os.getpid())]))"
@@ -239,8 +279,12 @@ class Dissect:
                 _, stderr = wait.result()
                 if process.returncode or not output.is_file():
                     detail = stderr.decode(errors="replace").strip().splitlines()
-                    raise DissectError(f"Dissect context collection failed (exit {process.returncode}): "
-                                       + (detail[-1][:1000] if detail else "No valid report was produced."))
+                    reason = detail[-1][:1000] if detail else "No valid report was produced."
+                    message = f"Dissect context collection failed (exit {process.returncode}): {reason}"
+                    deadline = re.fullmatch(r"review context construction exceeded (\d+(?:\.\d+)?) seconds", reason)
+                    if process.returncode == 124 and deadline:
+                        raise DissectTimeout(message, float(deadline[1]), timeout is not None)
+                    raise DissectError(message)
                 output.replace(directory / "context.json")
             finally:
                 cancelled.cancel()
