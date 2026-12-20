@@ -83,6 +83,27 @@ def activity_event(provider: str, event: dict) -> tuple[str | None, str | None]:
     return None, None
 
 
+
+def activity_detail(provider: str, event: dict) -> str | None:
+    """Retain a short visible worker update, never reasoning or tool output."""
+    kind = event.get("type") or event.get("event")
+    if provider == "codex" and kind == "item.completed":
+        item = event.get("item")
+        if isinstance(item, dict) and item.get("type") == "agent_message":
+            text = item.get("text")
+            if isinstance(text, str) and text.strip():
+                return text.strip()[:600]
+    if provider == "claude" and kind == "assistant":
+        message = event.get("message")
+        if isinstance(message, dict) and isinstance(message.get("content"), list):
+            for part in message["content"]:
+                if isinstance(part, dict) and part.get("type") == "text":
+                    text = part.get("text")
+                    if isinstance(text, str) and text.strip():
+                        return text.strip()[:600]
+    return None
+
+
 def record_activity(call: dict, label: str | None, timestamp: str, model: str | None = None) -> None:
     call["last_update_at"] = timestamp
     call["updates"] += 1
@@ -100,7 +121,7 @@ def record_activity(call: dict, label: str | None, timestamp: str, model: str | 
             del call["recent"][:-5]
 
 
-# A deliberately conservative shortcut for standalone factual enquiries.
+# Recognise standalone status enquiries for the independent read-only turn.
 # Compound instructions and substantive follow-ups remain conversational turns.
 _SUBJECT = r"(?:it|this(?: thing| task| work)?|the (?:current )?(?:task|work|implementation|job|process|agent|worker)|you|we|they|neon|gemini|astra|sol|sonnet|opus|fable|terra)"
 _PROGRESS_QUESTIONS = (
@@ -117,6 +138,8 @@ _PROGRESS_QUESTIONS = (
     rf"(?:has|have|did) {_SUBJECT} (?:stop(?:ped)?|finish(?:ed)?|stall(?:ed)?|pause(?:d)?|complete(?:d)?)",
     rf"why (?:is|are) {_SUBJECT} (?:blocked|paused|stuck)",
     rf"why did {_SUBJECT} stop(?: though)?",
+    rf"why (?:is|are) {_SUBJECT} taking so long",
+    r"what (?:is|are) (?:actually |currently )?going on(?: right now| now)?",
 )
 
 

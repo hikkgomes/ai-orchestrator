@@ -613,8 +613,14 @@ def test_worker_cannot_create_unreviewed_history(tmp_path, repository, action):
         git(request.cwd, "commit", *(["--amend"] if action == "amended" else []), "-m", "Worker bypassed controller")
         if action == "shared":
             git(request.cwd, "branch", "someone-else")
+    async def status_unavailable(spec, request, kwargs):
+        from ai_orchestrator.harness.providers import ProviderError
+        assert request.role == "status"
+        assert '"kind":"history"' in request.prompt or '"kind": "history"' in request.prompt
+        raise ProviderError("Provider unavailable")
+
     async def scenario():
-        runner = Worker(implementer=rogue_commit)
+        runner = Worker(implementer=rogue_commit, coordinator=status_unavailable)
         controller, project = await setup(tmp_path, repository, runner)
         try:
             chat = controller.create_conversation(project["id"])
@@ -638,7 +644,7 @@ def test_worker_cannot_create_unreviewed_history(tmp_path, repository, action):
             await controller.wait_idle()
             assert controller.task(task["id"])["status"] == "blocked"
             assert git(root, "rev-parse", "HEAD") == tip
-            assert [request.role for _, request in runner.calls] == ["implementer"]
+            assert [request.role for _, request in runner.calls] == ["implementer", "status"]
         finally:
             await controller.close()
     run(scenario())

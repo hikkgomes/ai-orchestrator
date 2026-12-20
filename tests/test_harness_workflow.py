@@ -1182,6 +1182,8 @@ def test_missing_dissect_blocks_review_and_preserves_implementation(tmp_path):
     "What exactly is being done right now?",
     "Could you give me a progress update?",
     "How much is left?",
+    "Why is it taking so long?",
+    "What's actually going on?",
     "Why did you stop though?",
     "How is the current task progressing? This is a read-only status enquiry. Do not steer, interrupt or change the ongoing work.",
 ])
@@ -1210,6 +1212,13 @@ def test_progress_enquiries_do_not_interrupt_active_calls(tmp_path, phase):
         calls = []
         async def runner(spec, request, **kwargs):
             calls.append(request)
+            if request.role == "status":
+                assert request.session_id is None and not request.schema
+                assert request.cwd != Path(project["path"])
+                assert '"active_calls"' in request.prompt
+                assert "Reading project files" in request.prompt
+                assert '"recent_checks"' in request.prompt
+                return ProviderResult(spec.provider, spec.model, "separate-status", "The worker is reading project files. The first increment is unfinished.", None, 0)
             if request.role == phase and (phase == "implementer" or request.schema and "message" in request.schema["properties"]):
                 kwargs["on_event"]({"event": "step_update", "step_update": {"tool_info": {"name": "read_file"}}} if spec.provider == "agy" else {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read"}]}})
                 entered.set()
@@ -1252,19 +1261,16 @@ def test_progress_enquiries_do_not_interrupt_active_calls(tmp_path, phase):
             session = controller.conversation(chat["id"])["session_id"]
             count = len(calls)
             response = await asyncio.wait_for(controller.send_message(chat["id"], "Hey, how is this thing going?", "status"), 1)
-            assert response["status"] == "completed"
+            assert response["status"] == "processing"
+            await asyncio.wait_for(controller._jobs[f"message:{response['message_id']}"], 2)
             messages = controller.conversation(chat["id"])["messages"]
-            assert messages[-1]["role"] == "system"
-            assert "0 of 1 increments accepted" in messages[-1]["content"]
-            assert "Core change" in messages[-1]["content"]
-            assert "Reading project files" in messages[-1]["content"]
-            assert "Last recorded activity" in messages[-1]["content"]
-            assert "Silence alone" in messages[-1]["content"]
-            assert "No work was interrupted" in messages[-1]["content"]
+            assert messages[-1]["role"] == "assistant"
+            assert "worker is reading project files" in messages[-1]["content"]
             assert controller.task(task["id"]) == before
             assert controller.conversation(chat["id"])["session_id"] == session
-            assert len(calls) == count
-            assert await controller.send_message(chat["id"], "Hey, how is this thing going?", "status") == response
+            assert len(calls) == count + 1
+            again = await controller.send_message(chat["id"], "Hey, how is this thing going?", "status")
+            assert again["message_id"] == response["message_id"] and again["status"] == "completed"
             assert controller.conversation(chat["id"])["messages"] == messages
             release.set()
             await controller.wait_idle()
@@ -1281,6 +1287,9 @@ def test_coordinator_blocker_is_published_once_without_resummarising(tmp_path):
     calls = []
     async def runner(spec, request, **kwargs):
         calls.append(request)
+        if request.role == "status":
+            from ai_orchestrator.harness.providers import ProviderError
+            raise ProviderError("Login unavailable")
         if request.role == "implementer":
             return result(spec, request, {"status": "discuss", "summary": "Signing is blocked.", "issues": ["Need approval."]})
         if request.role == "coordinator" and request.schema and "message" in request.schema["properties"]:
@@ -1306,9 +1315,10 @@ def test_coordinator_blocker_is_published_once_without_resummarising(tmp_path):
             assert messages[-1]["content"] == explanation and messages[-1]["status"] == "completed"
             assert not any(event["type"] == "conversation.summarised" for event in controller.events(task_id=task["id"]))
             count = len(calls)
-            await controller.send_message(chat["id"], "Why did it stop?", "progress")
+            response = await controller.send_message(chat["id"], "Why did it stop?", "progress")
+            await asyncio.wait_for(controller._jobs[f"message:{response['message_id']}"], 2)
             assert controller.task(task["id"]) == saved
-            assert len(calls) == count
+            assert len(calls) == count + 1
             status = controller.conversation(chat["id"])["messages"][-1]
             assert "Blocked. 0 of 1 increments accepted." in status["content"]
             assert "Waiting for your decision." in status["content"]
@@ -1320,6 +1330,9 @@ def test_coordinator_blocker_is_published_once_without_resummarising(tmp_path):
 
 def test_progress_enquiry_preserves_live_approval(tmp_path):
     async def runner(spec, request, **kwargs):
+        if request.role == "status":
+            from ai_orchestrator.harness.providers import ProviderError
+            raise ProviderError("Login unavailable")
         if request.role == "coordinator":
             return ProviderResult(spec.provider, spec.model, request.session_id or "summary", "Completed.", None, 0)
         answer = await kwargs["on_permission"]({"request_id": "native-progress-test", "subtype": "can_use_tool",
@@ -1339,7 +1352,8 @@ def test_progress_enquiry_preserves_live_approval(tmp_path):
                     break
             assert before["pending_action"]["live"] is True
             response = await controller.send_message(chat["id"], "Is it still running?", "progress")
-            assert response["status"] == "completed"
+            assert response["status"] == "processing"
+            await asyncio.wait_for(controller._jobs[f"message:{response['message_id']}"], 2)
             assert controller.task(task["id"]) == before
             message = controller.conversation(chat["id"])["messages"][-1]["content"]
             assert "Waiting for approval" in message and "not actively implementing" in message
@@ -1435,3 +1449,20 @@ def test_missing_worker_login_allows_adaptive_replacement_with_review(tmp_path):
         finally:
             await controller.close()
     asyncio.run(scenario())
+
+
+def test_status_snapshot_uses_only_visible_native_worker_updates():
+    from ai_orchestrator.harness.activity import activity_detail
+    assert activity_detail("claude", {"type": "assistant", "message": {"content": [
+        {"type": "thinking", "thinking": "private reasoning"},
+        {"type": "text", "text": "Checking fee allocation against the latest fixtures."},
+    ]}}) == "Checking fee allocation against the latest fixtures."
+    assert activity_detail("claude", {"type": "user", "message": {"content": [
+        {"type": "tool_result", "content": "private command output"},
+    ]}}) is None
+    assert activity_detail("codex", {"type": "item.completed", "item": {
+        "type": "reasoning", "text": "private reasoning",
+    }}) is None
+    assert activity_detail("codex", {"type": "item.completed", "item": {
+        "type": "agent_message", "text": "Finished the regression tests.",
+    }}) == "Finished the regression tests."

@@ -647,3 +647,20 @@ def test_astra_planner_disables_discovery_tools_without_changing_review(tmp_path
     review, _ = build_command(spec, ProviderRequest("Review", tmp_path, "reviewer", isolated_workspace=True))
     assert "shell_tool" not in review and "mcp_servers={}" not in review
     assert review[review.index("--sandbox") + 1] == "workspace-write"
+
+
+def test_status_only_invocation_has_no_task_session_or_tool_grants(tmp_path):
+    for provider in ("agy", "codex", "claude"):
+        argv, payload = build_command(ProviderSpec(provider, provider), ProviderRequest("Explain snapshot", tmp_path, "status"))
+        assert "--resume" not in argv and "--conversation" not in argv
+        if provider == "agy":
+            settings = json.loads(argv[argv.index("--settings") + 1])
+            assert settings["permissions"]["allow"] == []
+            assert "command(*)" in settings["permissions"]["deny"]
+            assert "mcp(*)" in settings["permissions"]["deny"]
+            assert settings["useG1Credits"] is False
+        elif provider == "codex":
+            assert "shell_tool" in argv and "mcp_servers={}" in argv
+        else:
+            assert argv[argv.index("--tools") + 1] == ""
+            assert "--strict-mcp-config" in argv

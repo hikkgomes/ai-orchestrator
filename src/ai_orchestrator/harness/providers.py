@@ -100,7 +100,7 @@ EventCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
 ProcessCallback = Callable[[int, int], Awaitable[None] | None]
 PermissionCallback = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 _PROVIDERS = {"codex", "claude", "agy"}
-_ROLES = {"coordinator", "planner", "reviewer", "implementer"}
+_ROLES = {"coordinator", "planner", "reviewer", "implementer", "status"}
 _ENV_KEYS = {"PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "TMP", "TEMP", "SYSTEMROOT"}
 _MAX_OUTPUT = 32 * 1024 * 1024
 _MAX_LINE = 8 * 1024 * 1024
@@ -200,6 +200,10 @@ def _agy_settings(request: ProviderRequest) -> dict[str, Any]:
             denials += ["write_file(*)"]
             settings["toolPermission"] = "strict" if native.get("toolPermission") == "strict" else "request-review"
             settings["enableTerminalSandbox"] = True
+        if request.role == "status":
+            permissions["allow"] = []
+            denials += ["command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "mcp(*)"]
+            settings["toolPermission"] = "strict"
         permissions["deny"] = list(dict.fromkeys([*permissions.get("deny", []), *denials]))
         return settings
     except (OSError, ValueError, AttributeError) as error:
@@ -225,7 +229,9 @@ def build_command(spec: ProviderSpec, request: ProviderRequest, schema_path: Pat
     advisory = brief_planner(spec.provider, spec.model, request.role)
     isolated_review = readonly and request.isolated_workspace and not advisory
     prompt = request.prompt
-    if advisory:
+    if request.role == "status":
+        prompt += "\n\nAnswer from the supplied snapshot only. Do not call tools."
+    elif advisory:
         prompt += "\n\nYou are the strategic planner. Reason over the supplied evidence only. Do not explore repositories, run tools, or delegate. If a material fact is missing, return discuss and request the exact file excerpt, symbol, dependency, test result or decision needed from Neon. Distinguish facts from assumptions. Return an ordered, scoped implementation plan with acceptance criteria and independently verifiable increments. Do not expand the authorised scope."
     elif readonly:
         prompt += "\n\nInspect and research without changing implementation files. Run appropriate permitted checks; keep any build or test artefacts out of tracked source. Do not commit, push, deploy or make unauthorised external changes. Report missing evidence only when it actually prevents your assigned work."
@@ -234,7 +240,7 @@ def build_command(spec: ProviderSpec, request: ProviderRequest, schema_path: Pat
         args = [spec.executable, "--no-daemon"]
         if readonly or not request.allow_subagents:
             args += ["--disable", "multi_agent", "--disable", "multi_agent_v2"]
-        if advisory:
+        if advisory or request.role == "status":
             # Invocation-local settings only; ordinary native Codex and reviewers
             # retain their tools. Empty MCP table and disabled plugins also
             # prevent indirect tool access and recursive orchestration.
@@ -243,9 +249,9 @@ def build_command(spec: ProviderSpec, request: ProviderRequest, schema_path: Pat
         args += ["exec", "--sandbox", "read-only" if readonly and not isolated_review else "workspace-write", "-c", 'forced_login_method="chatgpt"', "-c", 'model_provider="openai"']
         # A local plugin gets a qualified server namespace. Disable its stable
         # catalog identity for this worker only; keep all other plugins intact.
-        if not advisory:
+        if not advisory and request.role != "status":
             args += ["-c", f'plugins."{_HARNESS_PLUGIN_ID}".enabled=false']
-        if not advisory and codex_harness_override is not None:
+        if not advisory and request.role != "status" and codex_harness_override is not None:
             args += ["-c", codex_harness_override]
         if request.session_id:
             args += ["resume", request.session_id]
@@ -267,6 +273,9 @@ def build_command(spec: ProviderSpec, request: ProviderRequest, schema_path: Pat
         if not readonly and request.allow_subagents:
             selected_tools += ",Agent"
         args = [spec.executable, "--print", "--output-format", "stream-json", "--verbose", "--permission-mode", "plan" if readonly and not isolated_review else "auto", "--tools", selected_tools, "--disallowedTools", f"mcp__{_HARNESS_MCP_NAME}__*"]
+        if request.role == "status":
+            args[args.index("--tools") + 1] = ""
+            args += ["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands"]
         if request.interactive_permissions:
             args += ["--input-format", "stream-json", "--permission-prompt-tool", "stdio"]
         else:
@@ -288,7 +297,9 @@ def build_command(spec: ProviderSpec, request: ProviderRequest, schema_path: Pat
     # not its stdin protocol and would send a literal dash to the model.
     settings = _agy_settings(request)
     args = [spec.executable, "--input-format", "stream-json", "--output-format", "stream-json", "--mode", "plan" if readonly else "auto", "--settings", json.dumps(settings, separators=(",", ":"))]
-    if readonly:
+    if request.role == "status":
+        args += ["--sandbox", "--disable-slash-commands"]
+    elif readonly:
         args.append("--sandbox")
         if isolated_review:
             prompt += "\n\nUse native permission-approved inspection and check commands in this isolated task workspace. Do not change implementation files or circumvent denied operations."
@@ -752,7 +763,7 @@ async def invoke(
             await _auth_preflight(spec, cwd, env, cancel_event)
             if spec.provider == "codex":
                 await _codex_subscription_preflight(spec, cancel_event, on_event)
-                if not brief_planner(spec.provider, spec.model, request.role):
+                if request.role != "status" and not brief_planner(spec.provider, spec.model, request.role):
                     override = await _codex_harness_override(spec, cwd, env, cancel_event)
                     args, payload = build_command(spec, request, schema_path, codex_harness_override=override)
             if cancel_event is not None and cancel_event.is_set():
