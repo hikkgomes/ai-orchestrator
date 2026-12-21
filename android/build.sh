@@ -31,10 +31,13 @@ jar cf "$work/classes.jar" -C "$work/classes" .
 (cd "$work/dex" && zip -q -j "$work/unsigned.apk" classes*.dex)
 "$tools/zipalign" -f 4 "$work/unsigned.apk" "$work/aligned.apk"
 
-# Run the platform-independent URL and deep-link security tests.
+# Run the platform-independent URL, deep-link and notification identity tests.
 javac -encoding UTF-8 -d "$work/test" \
-  "$here/src/main/java/io/henriquegomes/relay/RelayOrigin.java" "$here/tests/RelayOriginTest.java"
+  "$here/src/main/java/io/henriquegomes/relay/RelayOrigin.java" \
+  "$here/src/main/java/io/henriquegomes/relay/RelayAlertIdentity.java" \
+  "$here/tests/RelayOriginTest.java" "$here/tests/RelayAlertIdentityTest.java"
 java -cp "$work/test" io.henriquegomes.relay.RelayOriginTest
+java -cp "$work/test" io.henriquegomes.relay.RelayAlertIdentityTest
 
 # Retain a single private signing identity for subsequent sideloaded updates.
 # Never put the key or its password in the repository or the APK.

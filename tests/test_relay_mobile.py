@@ -479,3 +479,24 @@ def test_native_inbox_migrates_existing_device_storage(tmp_path):
     assert store.authenticate(token)["id"] == device["id"]
     assert store.list()[0]["notifications"]
     assert len(store.native_pending(device["id"])) == 1
+
+
+def test_native_blocker_and_approval_have_distinct_stable_receipts(tmp_path):
+    store = DeviceStore(tmp_path)
+    device, _ = store.pair(store.pairing(None)['code'], 'Android', 'native')
+    store.native_enable(device['id'], True)
+    def alert(event_id, status):
+        return notification({'id': event_id, 'type': 'task.status', 'task_id': 't',
+                             'conversation_id': 'c', 'data': {'status': status}}, 'server')
+    blocker, approval = alert(1, 'blocked'), alert(2, 'waiting_for_approval')
+    assert blocker['tag'] == approval['tag']
+    store.record_events('server', 1, [(1, blocker)])
+    store.record_events('server', 2, [(2, approval)])
+    pending = store.native_pending(device['id'])
+    assert len(pending) == 2 and pending[0]['id'] != pending[1]['id']
+    assert [r['alert']['title'] for r in pending] == ['Relay needs attention', 'Approval needed']
+    reopened = DeviceStore(tmp_path)
+    assert reopened.native_pending(device['id']) == pending
+    reopened.native_ack(device['id'], [pending[0]['id']])
+    reopened.record_events('server', 2, [(2, approval)])
+    assert reopened.native_pending(device['id']) == pending[1:]

@@ -58,11 +58,13 @@ public final class RelayAlertService extends Service {
         context.stopService(new Intent(context, RelayAlertService.class));
     }
 
-    private PendingIntent open(String origin, String path, int request) {
+    private PendingIntent open(String origin, String path, String identity) {
         Intent intent = new Intent(this, RelayActivity.class).setAction(OPEN)
                 .putExtra("origin", origin).putExtra("path", RelayOrigin.alertPath(path))
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        return PendingIntent.getActivity(this, request, intent,
+        // Intent extras do not distinguish PendingIntents. Keep each tap target independent.
+        if (identity != null) intent.addCategory(identity);
+        return PendingIntent.getActivity(this, 0, intent,
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
     }
 
@@ -73,7 +75,7 @@ public final class RelayAlertService extends Service {
         return new Notification.Builder(this, CONNECTION)
                 .setSmallIcon(R.drawable.relay_notification).setContentTitle("Relay alerts")
                 .setContentText(detail).setStyle(new Notification.BigTextStyle().bigText(detail))
-                .setContentIntent(open(RelaySettings.origin(this), "/", 0))
+                .setContentIntent(open(RelaySettings.origin(this), "/", null))
                 .setOngoing(true).setOnlyAlertOnce(true)
                 .addAction(new Notification.Action.Builder(null, "Pause", stop).build()).build();
     }
@@ -180,14 +182,17 @@ public final class RelayAlertService extends Service {
 
     private boolean show(String origin, JSONObject alert, long receipt) {
         if (!permitted(this)) return false;
-        String tag = alert.optString("tag", "relay:" + receipt);
+        // The server tag groups updates by task. Only a retry of the same native receipt
+        // should replace an existing notification; a new approval must alert separately.
+        String identity = RelayAlertIdentity.forReceipt(origin, receipt);
+        String tag = identity != null ? identity : alert.optString("tag", "relay:" + receipt);
         String title = alert.optString("title", "Relay");
         String body = alert.optString("body", "Open Relay to continue.");
         Notification notice = new Notification.Builder(this, ALERTS)
                 .setSmallIcon(R.drawable.relay_notification)
                 .setContentTitle(title).setContentText(body)
                 .setStyle(new Notification.BigTextStyle().bigText(body))
-                .setContentIntent(open(origin, alert.optString("url", "/"), (int)(receipt ^ (receipt >>> 32))))
+                .setContentIntent(open(origin, alert.optString("url", "/"), identity != null ? identity : tag))
                 .setAutoCancel(true).setOnlyAlertOnce(true).setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setCategory(Notification.CATEGORY_STATUS).build();
         getSystemService(NotificationManager.class).notify(tag, ALERT_ID, notice);
