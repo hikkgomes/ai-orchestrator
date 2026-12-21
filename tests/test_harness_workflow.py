@@ -1185,6 +1185,14 @@ def test_missing_dissect_blocks_review_and_preserves_implementation(tmp_path):
     "Why is it taking so long?",
     "What's actually going on?",
     "Why did you stop though?",
+    "What the fuck is actually going on?",
+    "What the hell is going on right now?",
+    "¿Qué está pasando?",
+    "¿Qué está ocurriendo ahora mismo?",
+    "Que pasa?",
+    "O que está acontecendo?",
+    "O que tá acontecendo agora?",
+    "O que está a acontecer?",
     "How is the current task progressing? This is a read-only status enquiry. Do not steer, interrupt or change the ongoing work.",
 ])
 def test_clear_progress_enquiries(message):
@@ -1199,6 +1207,12 @@ def test_clear_progress_enquiries(message):
     "Continue the task.",
     "Yes, use the alternative.",
     "What happened?",
+    "What the fuck is actually going on? Resume it.",
+    "¿Qué está pasando? Continúa.",
+    "O que está acontecendo? Aprova isso.",
+    "¿Qué está pasando con la implementación?",
+    "O que está acontecendo no outro projeto?",
+    "What the hell is going on with the deployment?",
 ])
 def test_progress_enquiries_never_capture_mixed_instructions(message):
     from ai_orchestrator.harness.activity import progress_enquiry
@@ -1260,7 +1274,7 @@ def test_progress_enquiries_do_not_interrupt_active_calls(tmp_path, phase):
             before = controller.task(task["id"])
             session = controller.conversation(chat["id"])["session_id"]
             count = len(calls)
-            response = await asyncio.wait_for(controller.send_message(chat["id"], "Hey, how is this thing going?", "status"), 1)
+            response = await asyncio.wait_for(controller.send_message(chat["id"], "What the fuck is actually going on?" if phase == "implementer" else "¿Qué está pasando?", "status"), 1)
             assert response["status"] == "processing"
             await asyncio.wait_for(controller._jobs[f"message:{response['message_id']}"], 2)
             messages = controller.conversation(chat["id"])["messages"]
@@ -1269,7 +1283,7 @@ def test_progress_enquiries_do_not_interrupt_active_calls(tmp_path, phase):
             assert controller.task(task["id"]) == before
             assert controller.conversation(chat["id"])["session_id"] == session
             assert len(calls) == count + 1
-            again = await controller.send_message(chat["id"], "Hey, how is this thing going?", "status")
+            again = await controller.send_message(chat["id"], "What the fuck is actually going on?" if phase == "implementer" else "¿Qué está pasando?", "status")
             assert again["message_id"] == response["message_id"] and again["status"] == "completed"
             assert controller.conversation(chat["id"])["messages"] == messages
             release.set()
@@ -1351,7 +1365,7 @@ def test_progress_enquiry_preserves_live_approval(tmp_path):
                 if before["status"] == "waiting_for_approval":
                     break
             assert before["pending_action"]["live"] is True
-            response = await controller.send_message(chat["id"], "Is it still running?", "progress")
+            response = await controller.send_message(chat["id"], "O que está acontecendo?", "progress")
             assert response["status"] == "processing"
             await asyncio.wait_for(controller._jobs[f"message:{response['message_id']}"], 2)
             assert controller.task(task["id"]) == before

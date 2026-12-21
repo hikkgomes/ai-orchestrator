@@ -139,7 +139,9 @@ _PROGRESS_QUESTIONS = (
     rf"why (?:is|are) {_SUBJECT} (?:blocked|paused|stuck)",
     rf"why did {_SUBJECT} stop(?: though)?",
     rf"why (?:is|are) {_SUBJECT} taking so long",
-    r"what (?:is|are) (?:actually |currently )?going on(?: right now| now)?",
+    r"what (?:the (?:fuck|hell) )?(?:is|are) (?:actually |currently )?going on(?: right now| now)?",
+    r"qu[eé] (?:est[aá] (?:pasando|ocurriendo)|pasa)(?: (?:ahora|ahora mismo))?",
+    r"(?:o )?qu[eê] (?:est[aá] (?:acontecendo|a acontecer)|t[aá] acontecendo)(?: agora)?",
 )
 
 
@@ -153,7 +155,7 @@ def progress_enquiry(message: str) -> bool:
     text = re.sub(r"^(?:(?:can|could|would) you (?:please )?)?(?:give|show|tell) me (?:an? |the )?", "", text)
     text = re.sub(r"^(?:please |just )+", "", text)
     text = re.sub(r"[, ]+please[?.!]*$", "", text)
-    text = text.rstrip(" ?.!")
+    text = text.removeprefix("¿").strip().rstrip(" ?.!")
     # Only the complete remaining utterance may match. Do not discard other
     # clauses such as "and then resume it" or a user's approval.
     return any(re.fullmatch(pattern, text) for pattern in _PROGRESS_QUESTIONS)
