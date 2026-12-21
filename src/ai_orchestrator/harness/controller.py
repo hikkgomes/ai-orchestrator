@@ -1881,10 +1881,18 @@ class Controller:
                     "Do not edit files or invoke workers yourself. Your coordinator role is read-only. Use permitted inspection tools only; do not invoke arbitrary commands or unsandboxed tools. Respect every access denial: never try to reach the denied resource through another command, tool or provider. If optional inspection is denied, leave it out; if access is essential, identify the exact operation, target and permission needed. With no project, discuss/research and ask for a project only when implementation needs one.\n\n"
                     + config["instructions"]["communication"] + "\n\nContext:\n" + encode(context)
                 )
-                if not conversation["session_id"]:
-                    history = self.store.all("SELECT role,content,attachments_json FROM messages WHERE conversation_id=? AND id<? AND role IN ('user','assistant') AND status='completed' ORDER BY id", (conversation_id, message_id))
-                    if history:
-                        prompt += "\n\nEarlier messages in this conversation:\n\n" + "\n\n".join(row["role"] + ":\n" + row["content"] + ("\nAttachments: " + encode(row["attachments"]) if row.get("attachments") else "") for row in history)
+                history = self.store.all("SELECT role,content,attachments_json FROM messages WHERE conversation_id=? AND id<? AND role IN ('user','assistant') AND status='completed' ORDER BY id", (conversation_id, message_id))
+                if history:
+                    recent = history if not conversation["session_id"] else history[-12:]
+                    rendered = []
+                    total = 0
+                    for row in reversed(recent):
+                        entry = row["role"] + ":\n" + row["content"] + ("\nAttachments: " + encode(row["attachments"]) if row.get("attachments") else "")
+                        if conversation["session_id"] and total + len(entry) > 32000 and rendered:
+                            break
+                        rendered.append(entry)
+                        total += len(entry)
+                    prompt += "\n\nEarlier messages in this conversation:\n\n" + "\n\n".join(reversed(rendered))
                 prompt += "\n\n" + message["content"]
                 if execution:
                     prompt = execution["prompt"]

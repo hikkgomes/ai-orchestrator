@@ -604,3 +604,33 @@ def test_workspace_activity_reports_real_native_events_without_reasoning_or_argu
             runner.release.set()
             await controller.close()
     asyncio.run(scenario())
+
+
+def test_resumed_coordinator_session_retains_recent_conversation_messages(tmp_path):
+    class MultiTurnRunner(Runner):
+        async def __call__(self, spec, request, **kwargs):
+            self.calls.append((spec, request))
+            if len(self.calls) == 1:
+                data = {"reply": "1. Confirm host\n2. Confirm policy", "action": "none", "goal": "", "task_id": "", "units": []}
+                return ProviderResult(spec.provider, spec.model or "gemini-test", "native-conv-1", json.dumps(data), data, 0)
+            data = {"reply": "Confirmed both.", "action": "none", "goal": "", "task_id": "", "units": []}
+            return ProviderResult(spec.provider, spec.model or "gemini-test", request.session_id, json.dumps(data), data, 0)
+
+    async def scenario():
+        runner = MultiTurnRunner()
+        controller, project = await setup(tmp_path, runner)
+        try:
+            chat = controller.create_conversation(project["id"])
+            await controller.send_message(chat["id"], "Check status", "turn-1")
+            await controller.wait_idle()
+            await controller.send_message(chat["id"], "1. Yes\n2. Elaborate", "turn-2")
+            await controller.wait_idle()
+            assert len(runner.calls) == 2
+            second = runner.calls[1][1]
+            assert second.session_id == "native-conv-1"
+            assert "1. Confirm host\n2. Confirm policy" in second.prompt
+            assert "Check status" in second.prompt
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
