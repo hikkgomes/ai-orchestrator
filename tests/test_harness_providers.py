@@ -602,7 +602,7 @@ def test_isolated_review_can_run_native_checks_without_edit_tools(tmp_path, monk
     request = ProviderRequest("Review", tmp_path, "reviewer", isolated_workspace=True)
     codex, prompt = build_command(ProviderSpec("codex", "codex"), request)
     assert codex[codex.index("--sandbox") + 1] == "workspace-write"
-    assert b"Run appropriate permitted checks" in prompt
+    assert b"Read-only: inspect and run permitted checks" in prompt
     claude, _ = build_command(ProviderSpec("claude", "claude"), request)
     tools = claude[claude.index("--tools") + 1].split(",")
     assert "Bash" in tools and "Write" not in tools and "Edit" not in tools
@@ -643,7 +643,7 @@ def test_astra_planner_disables_discovery_tools_without_changing_review(tmp_path
     disabled = [argv[i + 1] for i, value in enumerate(argv) if value == "--disable"]
     assert {"shell_tool", "plugins", "remote_plugin", "multi_agent", "multi_agent_v2"} <= set(disabled)
     assert "mcp_servers={}" in argv and 'web_search="disabled"' in argv
-    assert b"Technical evidence" in payload and b"request the exact file excerpt" in payload
+    assert b"Technical evidence" in payload and b"return discuss and ask Neon" in payload
     review, _ = build_command(spec, ProviderRequest("Review", tmp_path, "reviewer", isolated_workspace=True))
     assert "shell_tool" not in review and "mcp_servers={}" not in review
     assert review[review.index("--sandbox") + 1] == "workspace-write"
@@ -664,3 +664,42 @@ def test_status_only_invocation_has_no_task_session_or_tool_grants(tmp_path):
         else:
             assert argv[argv.index("--tools") + 1] == ""
             assert "--strict-mcp-config" in argv
+            assert "--no-session-persistence" in argv
+
+
+def test_review_evidence_paths_wire_add_dir_for_codex_and_claude(tmp_path):
+    evidence = tmp_path / "evidence" / "context.json"
+    evidence.parent.mkdir()
+    evidence.write_text("{}")
+    for provider in ("codex", "claude"):
+        argv, _ = build_command(
+            ProviderSpec(provider, provider),
+            ProviderRequest("Review", tmp_path, "reviewer", isolated_workspace=True, review_evidence_paths=(evidence,)),
+        )
+        assert "--add-dir" in argv
+        assert str(evidence.parent.resolve()) in argv
+
+
+def test_claude_and_agy_account_quota_sets_provider_scope(tmp_path):
+    for provider in ("claude", "agy"):
+        receipt = _Receipt(ProviderSpec(provider, provider), ProviderRequest("Work", tmp_path, "implementer"))
+        with pytest.raises(ProviderBlocked) as exc:
+            receipt.finish(1, "5-hour usage limit reached")
+        assert getattr(exc.value, "quota_scope", None) == "provider"
+
+
+def test_codex_preflight_emits_windows_when_ordinary_usage_disallowed_and_marks_spend_control(monkeypatch):
+    from ai_orchestrator.harness import model_catalogue, providers
+
+    events = []
+    async def disallowed(_executable):
+        return {
+            "ordinaryUsageAllowed": False,
+            "rateLimits": {"limitId": "account", "primary": {"usedPercent": 100, "resetsAt": 1790000000}, "spendControlReached": True},
+        }
+    monkeypatch.setattr(model_catalogue, "read_codex_limits", disallowed)
+    with pytest.raises(ProviderBlocked) as exc:
+        asyncio.run(providers._codex_subscription_preflight(ProviderSpec("codex", "codex"), None, events.append))
+    assert getattr(exc.value, "quota_scope", None) == "provider"
+    assert any(event.get("type") == "subscription.quota" for event in events)
+

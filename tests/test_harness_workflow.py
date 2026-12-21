@@ -138,7 +138,7 @@ def test_workers_receive_exact_source_request_and_real_attachments_once(tmp_path
             message = await controller.send_message(chat["id"], original, "source-request", attachments=[source])
             await controller.wait_idle()
             task = controller.tasks(project["id"])[0]
-            assert task["status"] == "ready", task["error"]
+            assert task["status"] == "integrated", task["error"]
             assert task["routing"]["source_message"] == {"id": message["message_id"], "content": original, "attachments": [source]}
             assert implementations == reviews == 2
         finally:
@@ -483,10 +483,10 @@ def test_projectless_chat_attachment_and_prompt_overrides_preserve_original_mess
 
 def test_live_approval_is_durable_scoped_and_resolved_for_one_exact_action(tmp_path):
     async def runner(spec, request, **kwargs):
-        permission = {"request_id": "native-tool-1", "subtype": "can_use_tool", "tool_name": "Write", "input": {"file_path": str(request.cwd / "approved.txt"), "content": "one action\n"}}
+        permission = {"request_id": "native-tool-1", "subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "git push origin main"}}
         answer = await kwargs["on_permission"](permission)
         assert answer == {"behavior": "allow", "updatedInput": permission["input"]}
-        (request.cwd / "approved.txt").write_text(answer["updatedInput"]["content"])
+        (request.cwd / "approved.txt").write_text("one action\n")
         return result(spec, request, {"status": "complete", "summary": "The approved file is written.", "issues": []})
 
     async def scenario():
@@ -1350,7 +1350,7 @@ def test_progress_enquiry_preserves_live_approval(tmp_path):
         if request.role == "coordinator":
             return ProviderResult(spec.provider, spec.model, request.session_id or "summary", "Completed.", None, 0)
         answer = await kwargs["on_permission"]({"request_id": "native-progress-test", "subtype": "can_use_tool",
-            "tool_name": "Write", "input": {"file_path": str(request.cwd / "approved.txt"), "content": "approved"}})
+            "tool_name": "Bash", "input": {"command": "git push origin main"}})
         assert answer["behavior"] == "allow"
         (request.cwd / "approved.txt").write_text("approved")
         return result(spec, request, {"status": "complete", "summary": "Done.", "issues": []})
@@ -1480,3 +1480,127 @@ def test_status_snapshot_uses_only_visible_native_worker_updates():
     assert activity_detail("codex", {"type": "item.completed", "item": {
         "type": "agent_message", "text": "Finished the regression tests.",
     }}) == "Finished the regression tests."
+
+
+def test_in_worktree_tools_auto_approve_and_publish_respects_confirm_gate(tmp_path):
+    async def runner(spec, request, **kwargs):
+        write = {"request_id": "w1", "subtype": "can_use_tool", "tool_name": "Write",
+                 "input": {"file_path": str(request.cwd / "auto.txt"), "content": "ok\n"}}
+        bash = {"request_id": "b1", "subtype": "can_use_tool", "tool_name": "Bash",
+                "input": {"command": "pytest -q"}}
+        assert (await kwargs["on_permission"](write))["behavior"] == "allow"
+        assert (await kwargs["on_permission"](bash))["behavior"] == "allow"
+        (request.cwd / "auto.txt").write_text("ok\n")
+        return result(spec, request, {"status": "complete", "summary": "Done.", "issues": []})
+
+    async def scenario():
+        controller, project = await setup(tmp_path, runner)
+        try:
+            task = await controller.start_task(project["id"], "Write auto.txt", [{"title": "Write", "reviewers": []}])
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == "ready", saved["error"]
+            assert saved["approvals"] == []
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+def test_coordinator_consult_action_routes_query_to_specialist(tmp_path):
+    calls = []
+    async def runner(spec, request, **kwargs):
+        calls.append((spec.provider, request.role, request.prompt))
+        if request.role == "coordinator" and request.schema:
+            return result(spec, request, {
+                "reply": "", "action": "consult", "goal": "", "task_id": "", "units": [],
+                "consult": {"provider": "codex", "question": "Compare option A vs option B."},
+            })
+        if spec.provider == "codex":
+            return ProviderResult(spec.provider, "gpt-6.2-astra", "consult-1", "Option A avoids lock contention.", None, 0)
+        assert "Option A avoids lock contention." in request.prompt
+        return ProviderResult(spec.provider, spec.model or "neon", request.session_id, "Go with Option A to avoid lock contention.", None, 0)
+
+    async def scenario():
+        controller, project = await setup(tmp_path, runner)
+        try:
+            chat = controller.create_conversation(project["id"])
+            await controller.send_message(chat["id"], "Should we pick option A or B?", "consult-1")
+            await controller.wait_idle()
+            messages = controller.conversation(chat["id"])["messages"]
+            assert any(m["role"] == "assistant" and "Option A" in m["content"] for m in messages)
+            assert any(p == "codex" and r == "planner" for p, r, _ in calls)
+            assert not controller.tasks(project["id"])
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+def test_task_level_planning_splits_into_straight_increments(tmp_path):
+    implemented = []
+    async def runner(spec, request, **kwargs):
+        if request.role == "planner":
+            return result(spec, request, {"status": "ready", "message": "Step 1: core. Step 2: tests."})
+        if request.role == "coordinator":
+            return result(spec, request, decision(
+                "Split into two straight increments.",
+                "continue",
+                split_units=[
+                    {"title": "Core", "instructions": "Add core.txt", "complexity": "simple", "files": ["core.txt"], "checks": [], "implementer": "claude", "reviewers": [], "routing_reason": "First increment"},
+                    {"title": "Tests", "instructions": "Add test.txt", "complexity": "simple", "files": ["test.txt"], "checks": [], "implementer": "claude", "reviewers": [], "routing_reason": "Second increment"},
+                ],
+            ))
+        if request.role == "implementer":
+            filename = "core.txt" if "core.txt" in request.prompt else "test.txt"
+            implemented.append(filename)
+            (request.cwd / filename).write_text("ok\n")
+            return result(spec, request, {"status": "complete", "summary": f"Added {filename}.", "issues": []})
+        return result(spec, request, approved(request))
+
+    async def scenario():
+        controller, project = await setup(tmp_path, runner)
+        try:
+            task = await controller.start_task(project["id"], "Build feature", [{"title": "Plan feature", "planner": "codex", "reviewers": []}])
+            await controller.wait_idle()
+            saved = controller.task(task["id"])
+            assert saved["status"] == "ready", saved["error"]
+            assert len(saved["units"]) == 2
+            assert implemented == ["core.txt", "test.txt"]
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+def test_existing_validation_route_edit_reroutes_paused_task(tmp_path):
+    from ai_orchestrator.harness.validation import route_checks, routes
+    project = str(tmp_path / "proj")
+    toml = tmp_path / "validation.toml"
+    toml.write_text(f'[[routes]]\nproject="{project}"\nargv=["pytest"]\nenvironment="linux"\nrunner=["/usr/bin/true"]\n')
+    first = routes(tmp_path, project)
+    first_key = next(iter(first))
+    task = {
+        "unit_index": 0,
+        "config": {"validation": {"checks": [], "discover": True}},
+        "units": [{"status": "implementing", "files": [], "checks": [{"argv": ["pytest"], "cwd": ".", "environment": "linux", "route": first_key}]}],
+    }
+    toml.write_text(f'[[routes]]\nproject="{project}"\nargv=["pytest"]\nenvironment="linux-2"\nrunner=["/bin/echo"]\n')
+    second = routes(tmp_path, project)
+    second_key = next(iter(second))
+    assert first_key != second_key
+    changed = route_checks(task, second)
+    assert changed == [0]
+    assert task["units"][0]["checks"][0]["route"] == second_key
+    assert task["units"][0]["checks"][0]["environment"] == "linux-2"
+
+
+def test_snapshot_check_rejects_world_writable_directory(tmp_path):
+    import io, os
+    from ai_orchestrator.harness.snapshot_check import run as run_snapshot
+    insecure = tmp_path / "public"
+    insecure.mkdir()
+    os.chmod(insecure, 0o777)
+    try:
+        with pytest.raises(ConfigError, match="group- or world-writable"):
+            run_snapshot({"directory": str(insecure), "argv": ["/usr/bin/true"]}, "a" * 40, io.BytesIO(b""))
+    finally:
+        os.chmod(insecure, 0o700)
+

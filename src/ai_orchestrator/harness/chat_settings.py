@@ -9,7 +9,7 @@ from .config import ConfigError
 
 
 DEFAULT_SETTINGS = {
-    "routing": {"mode": "auto", "implementer": None, "reviewers": [], "planning": "auto", "planner": None, "review": "auto", "independent_review": False},
+    "routing": {"mode": "auto", "implementer": None, "reviewers": [], "planning": "auto", "planner": None, "review": "auto", "independent_review": False, "confirm_publish": False, "role_models": {}},
     "instructions": "",
     "providers": {},
 }
@@ -150,6 +150,23 @@ def validate_settings(value: dict | None, config: dict, base: dict | None = None
         raise ConfigError("The planner must be a configured provider.")
     if type(routing["independent_review"]) is not bool:
         raise ConfigError("independent_review must be a boolean.")
+    if type(routing["confirm_publish"]) is not bool:
+        raise ConfigError("confirm_publish must be a boolean.")
+    role_models = routing.get("role_models")
+    if role_models is None:
+        role_models = {}
+    if not isinstance(role_models, dict) or set(role_models) - {"planner", "implementer", "reviewer"}:
+        raise ConfigError("role_models supports only planner, implementer and reviewer.")
+    normalised_role_models = {}
+    for role_name, entry in role_models.items():
+        if entry is None:
+            continue
+        if not isinstance(entry, dict) or set(entry) - {"provider", "model", "effort"} or not isinstance(entry.get("provider"), str):
+            raise ConfigError("Each role_models entry needs a provider and supports only model and effort.")
+        selected_provider = entry["provider"]
+        resolved = resolve_profile(config, selected_provider, {k: v for k, v in entry.items() if k != "provider"})
+        normalised_role_models[role_name] = {"provider": selected_provider, "model": resolved["model"], "effort": resolved["effort"]}
+    routing["role_models"] = normalised_role_models
     if routing["review"] == "none" and config["routing"]["required_reviewers"]:
         raise ConfigError("This project requires review. Its required reviewers cannot be skipped.")
     overrides = result["providers"]
@@ -189,10 +206,13 @@ def unit_profiles(unit: dict, config: dict, providers: list[str], role: str | No
         if provider not in config["providers"] or key in choices:
             raise ConfigError("Increment model choices must name each configured provider and role at most once.")
         choices[key] = {field: value for field, value in choice.items() if field not in {"provider", "role"}}
-    pins = config.get("conversation_settings", {}).get("settings", {}).get("providers", {})
+    settings = config.get("conversation_settings", {}).get("settings", {})
+    pins = settings.get("providers", {})
+    role_pin = (settings.get("routing", {}).get("role_models") or {}).get(role) if role else None
     result = {}
     for provider in providers:
-        pin = pins.get(provider)
+        pin = ({k: role_pin[k] for k in ("model", "effort") if k in role_pin}
+               if role_pin and role_pin.get("provider") == provider else pins.get(provider))
         choice = pin or choices.get((provider, role)) or choices.get((provider, None))
         source = "chat" if pin else "coordinator" if choice else "configured"
         result[provider] = {**resolve_profile(config, provider, choice), "source": source}

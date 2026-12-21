@@ -1004,7 +1004,7 @@ def test_coordinator_action_starts_the_durable_workflow_and_returns_summary(tmp_
             await controller.send_message(conversation["id"], "Implement both requested changes", "implement-request")
             await controller.wait_idle()
             tasks = controller.tasks(project["id"])
-            assert len(tasks) == 1 and tasks[0]["status"] == "ready", tasks
+            assert len(tasks) == 1 and tasks[0]["status"] == "integrated", tasks
             assert tasks[0]["conversation_id"] == conversation["id"]
             assert len(tasks[0]["units"]) == 2
             assert len([r for r in controller.task(tasks[0]["id"])["receipts"] if r["kind"] == "review"]) == 2
@@ -1093,7 +1093,7 @@ def test_coordinator_can_select_additional_native_checks(tmp_path, repository):
             messages = controller.conversation(conversation["id"])["messages"]
             assert messages[0]["status"] == "completed"
             task = controller.tasks()[0]
-            assert task["status"] == "ready"
+            assert task["status"] == "integrated"
             assert task["units"][0]["worker_checks"][0]["argv"] == ["unapproved-check", "--all"]
             assert any(request.role == "implementer" and "unapproved-check" in request.prompt for _, request in worker.calls)
         finally:

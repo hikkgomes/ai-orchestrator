@@ -139,14 +139,16 @@ def provider_environment(source: Mapping[str, str] | None = None) -> dict[str, s
 # policy rejects unapproved commands in headless mode.
 _AGY_INSPECTION_PATTERNS = (
     r"^pwd$",
-    r"^ls([[:blank:]]+-(a|l|la|al))?$",
-    r"^find[[:blank:]]+(\.|docs)[[:blank:]]+-maxdepth[[:blank:]]+[1-5][[:blank:]]+-type[[:blank:]]+f$",
+    r"^ls([[:blank:]]+-(a|l|la|al))?([[:blank:]]+[A-Za-z0-9_][A-Za-z0-9_/-]*)?$",
+    r"^find[[:blank:]]+(\.|[A-Za-z0-9_][A-Za-z0-9_/-]*)[[:blank:]]+-maxdepth[[:blank:]]+[1-5][[:blank:]]+-type[[:blank:]]+f$",
     r"^git[[:blank:]]+status([[:blank:]]+(-sb|-bs|-s|-b|--short|--branch|--porcelain(=v[12])?))*$",
     r"^git[[:blank:]]+log([[:blank:]]+--oneline[[:blank:]]+-n[[:blank:]]+[1-9][0-9]?|[[:blank:]]+-n[[:blank:]]+[1-9][0-9]?[[:blank:]]+--oneline)$",
     r"^git[[:blank:]]+ls-files$",
     r"^git[[:blank:]]+branch[[:blank:]]+--show-current$",
     r"^git[[:blank:]]+rev-parse[[:blank:]]+(HEAD|--show-toplevel)$",
     r"^git[[:blank:]]+diff[[:blank:]]+--no-ext-diff[[:blank:]]+--no-textconv([[:blank:]]+--(stat|cached|name-only|name-status))*$",
+    r"^git[[:blank:]]+show[[:blank:]]+--no-ext-diff[[:blank:]]+--no-textconv([[:blank:]]+--stat)?[[:blank:]]+[A-Za-z0-9_][A-Za-z0-9_./~^-]*$",
+    r"^wc[[:blank:]]+-l[[:blank:]]+[A-Za-z0-9_][A-Za-z0-9_/-]*(\.[A-Za-z0-9_-]+)*$",
 )
 _AGY_INSPECTION_GUIDANCE = (
     "Relay permits the following bounded read-only inspection commands, as separate calls in the selected workspace: "
@@ -212,7 +214,7 @@ def _agy_settings(request: ProviderRequest) -> dict[str, Any]:
 
 def brief_planner(provider: str, model: str, role: str) -> bool:
     """Astra plans from the coordinator's evidence, not from repository tools."""
-    return provider == "codex" and model.endswith("-astra") and role == "planner"
+    return provider == "codex" and role == "planner" and "astra" in model.lower()
 
 
 def build_command(spec: ProviderSpec, request: ProviderRequest, schema_path: Path | None = None, *, codex_harness_override: str | None = None) -> tuple[list[str], bytes]:
@@ -232,9 +234,16 @@ def build_command(spec: ProviderSpec, request: ProviderRequest, schema_path: Pat
     if request.role == "status":
         prompt += "\n\nAnswer from the supplied snapshot only. Do not call tools."
     elif advisory:
-        prompt += "\n\nYou are the strategic planner. Reason over the supplied evidence only. Do not explore repositories, run tools, or delegate. If a material fact is missing, return discuss and request the exact file excerpt, symbol, dependency, test result or decision needed from Neon. Distinguish facts from assumptions. Return an ordered, scoped implementation plan with acceptance criteria and independently verifiable increments. Do not expand the authorised scope."
+        prompt += "\n\nPlan from the supplied brief only. Do not explore repositories, run tools or delegate. If a specific fact is missing, return discuss and ask Neon for it."
     elif readonly:
-        prompt += "\n\nInspect and research without changing implementation files. Run appropriate permitted checks; keep any build or test artefacts out of tracked source. Do not commit, push, deploy or make unauthorised external changes. Report missing evidence only when it actually prevents your assigned work."
+        prompt += "\n\nRead-only: inspect and run permitted checks without editing files."
+
+    evidence_dirs: list[str] = []
+    if request.review_evidence_paths and not advisory and request.role != "status":
+        for path in request.review_evidence_paths:
+            parent = str(path.resolve(strict=True).parent)
+            if parent not in evidence_dirs:
+                evidence_dirs.append(parent)
 
     if spec.provider == "codex":
         args = [spec.executable, "--no-daemon"]
@@ -247,6 +256,8 @@ def build_command(spec: ProviderSpec, request: ProviderRequest, schema_path: Pat
             args += ["--disable", "shell_tool", "--disable", "plugins", "--disable", "remote_plugin",
                      "-c", "mcp_servers={}", "-c", 'web_search="disabled"']
         args += ["exec", "--sandbox", "read-only" if readonly and not isolated_review else "workspace-write", "-c", 'forced_login_method="chatgpt"', "-c", 'model_provider="openai"']
+        for directory in evidence_dirs:
+            args += ["--add-dir", directory]
         # A local plugin gets a qualified server namespace. Disable its stable
         # catalog identity for this worker only; keep all other plugins intact.
         if not advisory and request.role != "status":
@@ -273,9 +284,11 @@ def build_command(spec: ProviderSpec, request: ProviderRequest, schema_path: Pat
         if not readonly and request.allow_subagents:
             selected_tools += ",Agent"
         args = [spec.executable, "--print", "--output-format", "stream-json", "--verbose", "--permission-mode", "plan" if readonly and not isolated_review else "auto", "--tools", selected_tools, "--disallowedTools", f"mcp__{_HARNESS_MCP_NAME}__*"]
+        for directory in evidence_dirs:
+            args += ["--add-dir", directory]
         if request.role == "status":
             args[args.index("--tools") + 1] = ""
-            args += ["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands"]
+            args += ["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands", "--no-session-persistence"]
         if request.interactive_permissions:
             args += ["--input-format", "stream-json", "--permission-prompt-tool", "stdio"]
         else:
@@ -437,6 +450,12 @@ class _Receipt:
             cls = ProviderBlocked if _BLOCKED.search(reason) else ProviderError
             error = cls(reason, **detail)
             if self.spec.provider == "codex" and re.search(r"workspace.{0,80}(?:out of credits|credits depleted)", reason, re.I):
+                error.quota_scope = "provider"
+            elif self.spec.provider in {"claude", "agy"} and cls is ProviderBlocked and re.search(
+                r"usage limit|quota (?:exceeded|exhausted)|rate.?limit|out of credits|credits depleted|5-?hour|weekly limit|account limit",
+                reason,
+                re.I,
+            ) and not re.search(r"model[- ]specific|this model only", reason, re.I):
                 error.quota_scope = "provider"
             raise error
         if not self.session_id:
@@ -613,6 +632,8 @@ async def _codex_subscription_preflight(spec: ProviderSpec, cancel_event: asynci
             error = ProviderBlocked("Codex ordinary subscription quota is unavailable or exhausted. Credits, reserve allowances and earned resets were not used.", provider="codex")
             account = response.get("rateLimits")
             if isinstance(account, dict):
+                if any(isinstance(account.get(name), dict) for name in ("primary", "secondary")):
+                    await _callback(on_event, {"type": "subscription.quota", "provider": "codex", "windows": [{key: value for key, value in account.items() if key in {"limitId", "primary", "secondary", "spendControlReached", "rateLimitReachedType"}}]})
                 exhausted = [account.get(name) for name in ("primary", "secondary")
                              if isinstance(account.get(name), dict)
                              and isinstance(account[name].get("usedPercent"), (int, float))
@@ -620,7 +641,7 @@ async def _codex_subscription_preflight(spec: ProviderSpec, cancel_event: asynci
                 resets = [window["resetsAt"] for window in exhausted if isinstance(window.get("resetsAt"), (int, float))]
                 if resets:
                     error.retry_at_epoch = max(resets)
-                if exhausted:
+                if exhausted or account.get("spendControlReached") is True or account.get("rateLimitReachedType"):
                     error.quota_scope = "provider"
             raise error
         account_limits = response.get("rateLimits")
@@ -652,8 +673,12 @@ async def _codex_subscription_preflight(spec: ProviderSpec, cancel_event: asynci
         await _callback(on_event, {"type": "subscription.quota", "provider": "codex", "windows": [{key: value for key, value in snapshot.items() if key in {"limitId", "primary", "secondary", "spendControlReached", "rateLimitReachedType"}} for snapshot in snapshots]})
         if exhausted:
             error = ProviderBlocked("Codex included subscription usage limit reached. Credits and earned quota resets were not used.", provider="codex")
-            if any(isinstance(account_limits.get(name), dict) and isinstance(account_limits[name].get("usedPercent"), (int, float))
-                   and account_limits[name]["usedPercent"] >= 100 for name in ("primary", "secondary")):
+            if (
+                any(isinstance(account_limits.get(name), dict) and isinstance(account_limits[name].get("usedPercent"), (int, float))
+                    and account_limits[name]["usedPercent"] >= 100 for name in ("primary", "secondary"))
+                or account_limits.get("spendControlReached") is True
+                or bool(account_limits.get("rateLimitReachedType"))
+            ):
                 error.quota_scope = "provider"
             resets = [window["resetsAt"] for window in exhausted if isinstance(window.get("resetsAt"), (int, float))]
             if resets:

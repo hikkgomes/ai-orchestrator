@@ -170,7 +170,7 @@ def test_inflight_settings_do_not_change_planned_or_running_work(tmp_path):
             runner.release.set()
             await controller.wait_idle()
             first = controller.tasks()[0]
-            assert first["status"] == "ready", first["error"]
+            assert first["status"] == "integrated", first["error"]
             assert first["routing"]["mode"] == "manual"
             assert first["conversation_settings"]["revision"] == 1
             assert first["units"][0]["implementer"] == "codex"

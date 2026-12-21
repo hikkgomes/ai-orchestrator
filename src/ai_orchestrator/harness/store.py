@@ -200,12 +200,12 @@ class Store:
         return result.lastrowid
 
     def update_task(self, task_id, **values):
-        permitted = {"status", "units", "unit_index", "worktree", "branch", "source_branch", "source_head", "base_head", "sessions", "error", "pending_action"}
+        permitted = {"status", "units", "unit_index", "worktree", "branch", "source_branch", "source_head", "base_head", "sessions", "error", "pending_action", "routing"}
         if not values.keys() <= permitted:
             raise ValueError("Invalid task update")
         columns = {}
         for key, value in values.items():
-            columns[key + "_json" if key in {"units", "sessions", "pending_action"} else key] = encode(value) if key in {"units", "sessions", "pending_action"} else value
+            columns[key + "_json" if key in {"units", "sessions", "pending_action", "routing"} else key] = encode(value) if key in {"units", "sessions", "pending_action", "routing"} else value
         columns["updated_at"] = now()
         self.execute("UPDATE tasks SET " + ",".join(f"{key}=?" for key in columns) + " WHERE id=?", (*columns.values(), task_id))
 
