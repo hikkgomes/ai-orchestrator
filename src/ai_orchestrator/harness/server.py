@@ -237,7 +237,11 @@ class HarnessAccess:
                 scope, receive, send
             )
             return
-        # Registering paths changes which local repositories are exposed.
+        if path.startswith("/api/oauth/") and not (local_bearer or browser_session):
+            await JSONResponse({"error": "This action requires a local owner session."}, 403)(
+                scope, receive, send
+            )
+            return
         if path == "/api/session" and request.method == "POST" and not local_bearer:
             await JSONResponse({"error": "Use the local harness credential to unlock."}, 401)(
                 scope, receive, send
@@ -592,6 +596,8 @@ def build_app(
         name = request.path_params["name"]
         if name not in dispatch:
             return JSONResponse({"error": "Unknown harness tool."}, 404)
+        if name == "harness_pick_folder" and (not getattr(request.state, "harness_owner", False) or getattr(request.state, "harness_peer", False)):
+            return JSONResponse({"error": "Folder selection dialogs are only available on the local computer. Enter the path directly instead."}, 403)
         try:
             arguments = await read_json(request)
             result = await dispatch[name](**arguments)

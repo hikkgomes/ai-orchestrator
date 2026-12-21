@@ -415,10 +415,14 @@ class HarnessOAuth:
             result = self.consent_status(request.query_params.get("request_id", ""))
             return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
-        async def pending(_request: Request) -> Response:
+        async def pending(request: Request) -> Response:
+            if not getattr(request.state, "harness_owner", False):
+                return JSONResponse({"error": "Local owner session required."}, 403)
             return JSONResponse({"requests": self.pending()}, headers={"Cache-Control": "no-store"})
 
         async def decision(request: Request) -> Response:
+            if not getattr(request.state, "harness_owner", False):
+                return JSONResponse({"error": "Local owner session required."}, 403)
             if request.path_params["decision"] not in {"approve", "deny"}:
                 return JSONResponse({"error": "Unknown consent action."}, 404)
             try:

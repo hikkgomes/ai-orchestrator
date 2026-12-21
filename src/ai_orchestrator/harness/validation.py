@@ -56,8 +56,11 @@ def route_checks(task: dict, available: dict[str, dict]) -> list[int]:
             continue
         matches = [(index, check) for index, unit in enumerate(units)
                    if index >= task["unit_index"] and unit["status"] != "completed"
-                   for check in unit["checks"] if check["argv"] == route["argv"] and check["cwd"] == "."
-                   and check["environment"] == "local" and not check.get("route")
+                   for check in unit["checks"] if check.get("focused_for", check["argv"]) == route["argv"] and check["cwd"] == "."
+                   and (
+                       (check["environment"] == "local" and not check.get("route"))
+                       or (check.get("route") and check.get("route") not in available)
+                   )
                    and not ({"expect_stdout", "reject_output"} & check.keys())]
         if not matches:
             continue
@@ -70,9 +73,11 @@ def route_checks(task: dict, available: dict[str, dict]) -> list[int]:
             # Only defer to a check that is actually scheduled. The final tree
             # must also pass the full command, even when later units omit it.
             if boundary is not None and index < boundary and any(i == boundary for i, _ in matches):
-                check.update(argv=route["focused_argv"], focused_for=route["argv"])
+                check.pop("route", None)
+                check.update(argv=route["focused_argv"], environment="local", focused_for=route["argv"])
             else:
-                check.update(environment=route["environment"], route=key)
+                check.pop("focused_for", None)
+                check.update(argv=route["argv"], environment=route["environment"], route=key)
             changed.add(index)
         if not any(c.get("route") == key for c in units[-1]["checks"]):
             full = next(c for _, c in matches if c.get("route") == key)

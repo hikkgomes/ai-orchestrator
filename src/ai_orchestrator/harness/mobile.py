@@ -360,7 +360,10 @@ def notification(event: dict, node: str) -> dict | None:
         "task.ready": "Work is ready", "task.integrated": "Changes applied",
         "task.blocked": "Relay needs attention", "task.failed": "Work needs attention",
         "task.waiting_for_quota": "Waiting for model access", "task.waiting_for_approval": "Approval needed",
+        "approval.requested": "Approval needed",
         "conversation.blocked": "Relay needs attention", "conversation.failed": "Relay needs attention",
+        "conversation.waiting_for_quota": "Waiting for model access",
+        "conversation.summarised": "Neon has replied",
         "message.completed": "Neon has replied", "message.failed": "Relay needs attention",
         "conversation.answered": "Neon has replied",
     }

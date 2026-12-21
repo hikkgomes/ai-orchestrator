@@ -21,6 +21,10 @@ def run(profile: dict, tree: str, stream: BinaryIO) -> int:
     directory = Path(profile["directory"])
     if not directory.is_absolute() or not directory.is_dir():
         raise ConfigError("The validation directory must be an existing absolute path.")
+    if os.name == "posix":
+        stat = directory.stat()
+        if stat.st_uid != os.geteuid() or (stat.st_mode & 0o022):
+            raise ConfigError("The validation directory must be owned by this user and not group- or world-writable.")
     argv = validate_check({"argv": profile["argv"]})["argv"]
     with tempfile.TemporaryDirectory(dir=directory, prefix="relay-check-") as work:
         root = Path(work)

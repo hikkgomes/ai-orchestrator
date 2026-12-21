@@ -281,7 +281,11 @@ class Dissect:
                     detail = stderr.decode(errors="replace").strip().splitlines()
                     reason = detail[-1][:1000] if detail else "No valid report was produced."
                     message = f"Dissect context collection failed (exit {process.returncode}): {reason}"
-                    deadline = re.fullmatch(r"review context construction exceeded (\d+(?:\.\d+)?) seconds", reason)
+                    deadline = next(
+                        (match for line in reversed(detail)
+                         if (match := re.search(r"review context construction exceeded (\d+(?:\.\d+)?) seconds", line))),
+                        None,
+                    )
                     if process.returncode == 124 and deadline:
                         raise DissectTimeout(message, float(deadline[1]), timeout is not None)
                     raise DissectError(message)
