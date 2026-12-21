@@ -99,7 +99,7 @@ The local daemon binds only to loopback. `orch open` opens the panel with a one-
 
 The Codex stdio bridge reads the private local connection settings and forwards MCP tools/resources through the maintained SDK. The panel resource advertises both global and thread entrypoints. Native Codex model selection and native conversation history are unchanged.
 
-The bridge additionally exposes eleven app-only owner tools: three for routing knowledge, three for folder/project actions, four for creating chats, reading/updating settings and renaming chats, and one for model discovery. They call the private authenticated local HTTP API. The public MCP catalogue does not contain these tools, and OAuth credentials cannot invoke the local API. Public task results expose their routing decisions and revision numbers, not the full private guidance snapshot.
+The bridge additionally exposes nineteen app-only owner tools covering routing knowledge, folder/project actions, chat creation/settings/search/rename, message retries, live approvals, attachments, diffs, file browsing and model discovery. They call the private authenticated local HTTP API. The public MCP catalogue does not contain these tools, and OAuth credentials cannot invoke the local API. Public task results expose their routing decisions and revision numbers, not the full private guidance snapshot.
 
 The private plugin is `ai-harness@henrique-harness`; its global entrypoint is `codex://plugins/ai-harness@henrique-harness/app/harness_open_workspace`. See [the local plugin instructions](../integrations/codex/README.md) for installation. `orch open` opens the same workspace in a local browser. Verify native rendering separately from the bridge handshake.
 

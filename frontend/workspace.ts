@@ -418,9 +418,10 @@ function renderHeader() {
     $("project-chip").classList.toggle("attached", Boolean(project));
     $("project-chip").title = project?.path || "Choose a project for this chat";
     const customModels = Object.keys(settings.providers).length > 0;
-    $("routing-chip-label").textContent = settings.routing.mode === "manual" ? "Custom team" : customModels ? "Custom models" : "Auto";
-    $("routing-chip").title = ["Chat settings", settings.instructions ? "Custom instructions" : "", customModels ? "Custom models" : ""].filter(Boolean).join(" · ");
-    $("routing-chip").classList.toggle("customised", Boolean(settings.instructions) || customModels || settings.routing.mode === "manual");
+    const customStages = settings.routing.planning !== "auto" || Boolean(settings.routing.planner) || settings.routing.review !== "auto" || settings.routing.independent_review || Boolean(settings.routing.confirm_publish);
+    $("routing-chip-label").textContent = settings.routing.mode === "manual" ? "Custom team" : customModels ? "Custom models" : customStages ? "Custom workflow" : "Auto";
+    $("routing-chip").title = ["Chat settings", settings.instructions ? "Custom instructions" : "", customModels ? "Custom models" : "", customStages ? "Custom workflow" : ""].filter(Boolean).join(" · ");
+    $("routing-chip").classList.toggle("customised", Boolean(settings.instructions) || customModels || customStages || settings.routing.mode === "manual");
     $("prompt-chip").classList.toggle("customised", Boolean(draft.promptOverrides));
     $("prompt-chip-label").textContent = draft.promptOverrides ? "Message override" : "This message";
     $("draft-status").textContent = sending.has(operationKey(drafts.active)) ? "Sending…" : draft.message ? "Draft saved" : "";
@@ -607,9 +608,10 @@ function renderWork(task: Value) {
     }
     card.append(node("div", "", "work-live-activity"));
     const approval = task.pending_action;
+    const duplicatedInChat = (approval?.kind === "input" || approval?.kind === "wait") && approval?.reason && (conversation?.messages || []).some((m: Value) => m.role === "assistant" && m.content === approval.reason);
     const problem = approval?.kind === "permission"
         ? `${approval.provider ? providerLabel(approval.provider) : "The provider"} needs permission to continue. Review Details, resolve the required access in the provider client, then resume.`
-        : approval?.reason || task.error;
+        : duplicatedInChat ? "" : approval?.reason || task.error;
     if (problem) {
         const summary = String(problem).split("\n")[0];
         card.append(node("p", summary.length > 350 ? `${summary.slice(0, 349).trimEnd()}…` : summary, "work-problem"));
@@ -721,7 +723,11 @@ function renderWorkDetails(summary: Value) {
     const thread = disclosure(`${summary.id}:workers`, `Worker conversation${discussion.length ? ` · ${discussion.length}` : ""}`, "worker-thread");
     for (const message of discussion) {
         const entry = node("article", "", `worker-message ${message.direction || ""}`);
-        entry.append(node("div", [providerLabel(message.provider), message.model, message.role, message.direction, message.status].filter(Boolean).join(" · "), "worker-message-label"));
+        const usage = message.metadata?.native_usage;
+        const usageText = usage && typeof usage === "object"
+            ? Object.entries(usage).map(([key, value]) => `${key.replace(/_/g, " ")}: ${Number(value).toLocaleString()}`).join(", ")
+            : "";
+        entry.append(node("div", [providerLabel(message.provider), message.model, message.role, message.direction, message.status, usageText ? `tokens (${usageText})` : ""].filter(Boolean).join(" · "), "worker-message-label"));
         const content = node("pre", String(message.content || ""), "worker-message-content");
         entry.append(content); thread.append(entry);
     }
@@ -1407,9 +1413,30 @@ async function monitorDesktopNodes() {
         }));
     } finally { desktopMonitoring = false; if (!stopped) desktopMonitorTimer = setTimeout(monitorDesktopNodes, 5000); }
 }
+async function openFromDeepLink(detail: { nodeId?: string; conversationId?: string; taskId?: string }) {
+    try {
+        if (detail.nodeId && detail.nodeId !== selectedNode) await switchNode(detail.nodeId === client.node_id ? "local" : detail.nodeId);
+        if (detail.conversationId) await selectChat(detail.conversationId);
+        if (detail.taskId) {
+            openDetails.add(detail.taskId);
+            const target = (snapshot.tasks || []).find((item: Value) => item.id === detail.taskId) || { id: detail.taskId };
+            void loadTaskDetails(target);
+            renderConversation();
+        }
+    } catch (error) { showError(error); }
+}
 window.addEventListener("relay-open-conversation", async (event: Event) => {
-    const detail = (event as CustomEvent).detail || {};
-    try { if (detail.nodeId && detail.nodeId !== selectedNode) await switchNode(detail.nodeId === client.node_id ? "local" : detail.nodeId); if (detail.conversationId) await selectChat(detail.conversationId); } catch (error) { showError(error); }
+    await openFromDeepLink((event as CustomEvent).detail || {});
+});
+window.addEventListener("hashchange", async () => {
+    if (!location.hash) return;
+    const params = new URLSearchParams(location.hash.slice(1));
+    const nodeId = params.get("node") || undefined;
+    const conversationId = params.get("conversation") || undefined;
+    const taskId = params.get("task") || undefined;
+    if (!nodeId && !conversationId && !taskId) return;
+    history.replaceState(null, "", location.pathname + location.search);
+    await openFromDeepLink({ nodeId, conversationId, taskId });
 });
 $("pair-form").onsubmit = async event => {
     event.preventDefault();

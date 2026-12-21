@@ -512,7 +512,8 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
             content.body = String((value["body"] as? String ?? "").prefix(600))
             content.sound = .default
             content.userInfo = ["conversationId": String((value["conversationId"] as? String ?? "").prefix(160)),
-                                "nodeId": String((value["nodeId"] as? String ?? "local").prefix(48))]
+                                "nodeId": String((value["nodeId"] as? String ?? "local").prefix(48)),
+                                "taskId": String((value["taskId"] as? String ?? "").prefix(160))]
             let identifier = String((value["tag"] as? String ?? UUID().uuidString).prefix(160))
             UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
         }
@@ -526,7 +527,9 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
         let info = response.notification.request.content.userInfo
         DispatchQueue.main.async {
-            self.nextConversation = ["conversationId": info["conversationId"] as? String ?? "", "nodeId": info["nodeId"] as? String ?? "local"]
+            self.nextConversation = ["conversationId": info["conversationId"] as? String ?? "",
+                                     "nodeId": info["nodeId"] as? String ?? "local",
+                                     "taskId": info["taskId"] as? String ?? ""]
             self.showWindow()
             self.openPendingConversation()
         }

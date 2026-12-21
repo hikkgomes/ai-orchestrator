@@ -76,6 +76,8 @@ export class ChatSettingsEditor {
             $<HTMLSelectElement>("chat-planning").value = settings.routing.planning;
             $<HTMLSelectElement>("chat-review").value = settings.routing.review;
             $<HTMLInputElement>("chat-independent-review").checked = settings.routing.independent_review;
+            const confirmPublish = document.getElementById("chat-confirm-publish") as HTMLInputElement | null;
+            if (confirmPublish) confirmPublish.checked = Boolean(settings.routing.confirm_publish);
             this.models.load(this.options, settings.providers);
             this.updateMode();
             this.busy(false);
@@ -143,12 +145,14 @@ export class ChatSettingsEditor {
         if (problem) { $("chat-settings-error").textContent = problem; return; }
         const planning = $<HTMLSelectElement>("chat-planning").value as ChatSettings["routing"]["planning"];
         const review = $<HTMLSelectElement>("chat-review").value as ChatSettings["routing"]["review"];
+        const confirmPublish = (document.getElementById("chat-confirm-publish") as HTMLInputElement | null)?.checked ?? false;
         const settings: ChatSettings = {
             instructions: $<HTMLTextAreaElement>("chat-instructions").value.trim(),
             routing: {
                 mode: manual ? "manual" : "auto", implementer: manual ? team.implementer : null, reviewers: manual && review !== "none" ? team.reviewers : [],
                 planning, planner: planning === "never" ? null : $<HTMLSelectElement>("chat-planner").value || null,
                 review, independent_review: review !== "none" && $<HTMLInputElement>("chat-independent-review").checked,
+                ...(confirmPublish ? { confirm_publish: true } : {}),
             }, providers: this.models.value(),
         };
         this.busy(true);

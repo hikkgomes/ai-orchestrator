@@ -6,6 +6,7 @@ export type RoutingSettings = {
     planner: string | null;
     review: "auto" | "required" | "none";
     independent_review: boolean;
+    confirm_publish?: boolean;
 };
 export type ChatSettings = {
     routing: RoutingSettings;
@@ -24,7 +25,7 @@ export type Draft = {
     updatedAt: string;
 };
 export const defaultSettings = (): ChatSettings => ({
-    routing: { mode: "auto", implementer: null, reviewers: [], planning: "auto", planner: null, review: "auto", independent_review: false },
+    routing: { mode: "auto", implementer: null, reviewers: [], planning: "auto", planner: null, review: "auto", independent_review: false, confirm_publish: false },
     instructions: "", providers: {},
 });
 export function normaliseSettings(value?: Partial<ChatSettings>): ChatSettings {

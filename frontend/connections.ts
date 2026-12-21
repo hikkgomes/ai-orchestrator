@@ -162,7 +162,8 @@ export class Connections {
     private async copy(id: string, message: string) {
         const field = $<HTMLInputElement>(id);
         try {
-            await navigator.clipboard.writeText(field.value);
+            if ((window as Value).relayDesktop?.copyText) await (window as Value).relayDesktop.copyText(field.value);
+            else await navigator.clipboard.writeText(field.value);
             $("pairing-status").textContent = message;
         } catch {
             // WKWebView or a restrictive browser may not expose clipboard.write.

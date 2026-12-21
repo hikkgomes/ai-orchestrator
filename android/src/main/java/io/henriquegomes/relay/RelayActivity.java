@@ -136,6 +136,27 @@ public final class RelayActivity extends Activity {
                 CookieManager.getInstance().flush();
             }
         });
+        web.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
+            if (!RelayOrigin.sameOrigin(RelaySettings.origin(RelayActivity.this), url)) return;
+            try {
+                android.app.DownloadManager.Request req = new android.app.DownloadManager.Request(Uri.parse(url));
+                String cookie = CookieManager.getInstance().getCookie(url);
+                if (cookie != null && !cookie.isEmpty()) req.addRequestHeader("Cookie", cookie);
+                if (userAgent != null && !userAgent.isEmpty()) req.addRequestHeader("User-Agent", userAgent);
+                String name = android.webkit.URLUtil.guessFileName(url, contentDisposition, mimetype);
+                req.setTitle(name);
+                req.setMimeType(mimetype);
+                req.setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                req.setDestinationInExternalPublicDir(android.os.Environment.DIRECTORY_DOWNLOADS, name);
+                android.app.DownloadManager dm = (android.app.DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+                if (dm != null) {
+                    dm.enqueue(req);
+                    toast("Downloading " + name);
+                }
+            } catch (RuntimeException error) {
+                toast("Could not download attachment.");
+            }
+        });
         web.setWebChromeClient(new WebChromeClient() {
             @Override public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback,
                                                        FileChooserParams params) {
