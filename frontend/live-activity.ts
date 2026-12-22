@@ -45,7 +45,7 @@ export function activityCard(call: Value | undefined, options: { title: string; 
         const model = call.observed_model || call.model || options.model;
         const label = [model, call.effort].filter(Boolean).join(" · ");
         if (label) card.append(el("p", label, "activity-model"));
-        card.append(el("p", call.label || "Waiting for native-client updates", "activity-current"));
+        card.append(el("p", call.label || "Working…", "activity-current"));
         const recent: Value[] = call.recent || [];
         if (recent.length > 1) {
             const history = el("ul", "", "activity-history");
@@ -57,11 +57,11 @@ export function activityCard(call: Value | undefined, options: { title: string; 
         const meta = el("div", "", "activity-meta");
         meta.append(el("span", String(call.updates || 0) + " client updates"));
         if (call.last_update_at) meta.append(time(call.last_update_at, "Last update ", " ago"));
-        else meta.append(el("span", "Awaiting the first update"));
+        else meta.append(el("span", "Starting…"));
         card.append(meta);
     } else {
         if (options.model) card.append(el("p", options.model, "activity-model"));
-        card.append(el("p", options.pending === false ? "Waiting for availability." : "Waiting for the next client update.", "activity-current"));
+        card.append(el("p", options.pending === false ? "Waiting for availability." : "Working…", "activity-current"));
     }
     return card;
 }

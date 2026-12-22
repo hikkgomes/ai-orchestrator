@@ -60,6 +60,7 @@
       <div id="chat-search-navigation" class="chat-search-navigation" role="region" aria-label="Message search results" hidden></div>
       <div class="conversation-body">
         <div id="messages" class="messages" role="log" aria-label="Chat" aria-live="polite"></div>
+        <section id="active-work-dock" class="active-work-dock" aria-label="Active task" hidden></section>
         <div class="composer-wrap">
           <form id="message-form" class="composer">
             <div class="composer-topline"><span class="provider-identity"><svg class="icon" aria-hidden="true"><use href="#icon-spark"/></svg><strong id="composer-provider">Gemini</strong><span id="composer-provider-detail">Google</span></span><span id="draft-status" class="saved-label"></span></div>
@@ -87,6 +88,19 @@
         </div>
       </div>
     </main>
+    <aside id="task-inspector" class="task-inspector" aria-label="Task inspector" hidden>
+      <div class="task-inspector-header">
+        <div><span id="inspector-eyebrow" class="eyebrow">TASK INSPECTOR</span><h2 id="inspector-title">Task details</h2></div>
+        <button id="close-task-inspector" type="button" class="icon-button" aria-label="Close inspector"><svg class="icon"><use href="#icon-close"/></svg></button>
+      </div>
+      <div id="inspector-tabs" class="inspector-tabs" role="tablist">
+        <button type="button" class="inspector-tab active" data-tab="overview" role="tab" aria-selected="true">Overview</button>
+        <button type="button" class="inspector-tab" data-tab="changes" role="tab" aria-selected="false">Changes</button>
+        <button type="button" class="inspector-tab" data-tab="checks" role="tab" aria-selected="false">Checks</button>
+        <button type="button" class="inspector-tab" data-tab="agents" role="tab" aria-selected="false">Agents</button>
+      </div>
+      <div id="inspector-body" class="inspector-body"></div>
+    </aside>
   </div>
   <dialog id="path-dialog"><form id="path-form">
     <div class="dialog-heading"><h2>Open a project</h2><button type="button" class="icon-button" data-close="path-dialog" aria-label="Close"><svg class="icon"><use href="#icon-close"/></svg></button></div>

@@ -578,6 +578,25 @@ function renderConversation() {
                     }).catch(showError);
                 });
             markMatches(body, queryText());
+            if (role === "assistant") {
+                body.querySelectorAll("pre").forEach(pre => {
+                    if (pre.querySelector(".code-copy-btn")) return;
+                    const code = pre.querySelector("code")?.textContent || pre.textContent || "";
+                    if (!code.trim()) return;
+                    const btn = node("button", "Copy", "code-copy-btn");
+                    btn.type = "button";
+                    btn.onclick = async () => {
+                        try {
+                            if (window.relayDesktop?.copyText) await window.relayDesktop.copyText(code);
+                            else await navigator.clipboard.writeText(code);
+                            btn.textContent = "Copied";
+                            setTimeout(() => { btn.textContent = "Copy"; }, 1400);
+                        } catch { btn.textContent = "Failed"; }
+                    };
+                    pre.classList.add("has-copy");
+                    pre.append(btn);
+                });
+            }
             article.append(body);
             messageActions.attach(article, label, body, String(message.content || ""), author, !externalChat());
         }
@@ -618,6 +637,216 @@ function renderConversation() {
     renderSearchNavigation(messages);
     renderLiveActivity();
     container.scrollTop = nearBottom ? container.scrollHeight : oldScroll;
+}
+let inspectedTaskId: string | null = null;
+let inspectorTab: "overview" | "changes" | "checks" | "agents" = "overview";
+const closeInspectorBtn = document.getElementById("close-task-inspector");
+if (closeInspectorBtn) closeInspectorBtn.onclick = () => { inspectedTaskId = null; renderTaskInspector(); };
+document.querySelectorAll<HTMLButtonElement>("#inspector-tabs .inspector-tab").forEach(button => {
+    button.onclick = () => {
+        inspectorTab = (button.dataset.tab as typeof inspectorTab) || "overview";
+        document.querySelectorAll<HTMLButtonElement>("#inspector-tabs .inspector-tab").forEach(tab => {
+            const active = tab === button;
+            tab.classList.toggle("active", active);
+            tab.setAttribute("aria-selected", String(active));
+        });
+        renderTaskInspector();
+    };
+});
+function openInspector(task: Value, tab?: typeof inspectorTab) {
+    inspectedTaskId = task.id;
+    if (tab) {
+        inspectorTab = tab;
+        document.querySelectorAll<HTMLButtonElement>("#inspector-tabs .inspector-tab").forEach(button => {
+            const active = button.dataset.tab === tab;
+            button.classList.toggle("active", active);
+            button.setAttribute("aria-selected", String(active));
+        });
+    }
+    openDetails.add(task.id);
+    void loadTaskDetails(task);
+    renderTaskInspector();
+}
+function renderActiveWorkDock() {
+    const dock = document.getElementById("active-work-dock");
+    if (!dock) return;
+    const chat = conversation?.id === drafts.active ? conversation : null;
+    const activeStates = new Set([...runningStates, "waiting_for_approval", "waiting_for_quota", "blocked", "ready"]);
+    const ownTasks: Value[] = (snapshot.tasks || []).filter((t: Value) => t.conversation_id === drafts.active && activeStates.has(t.status));
+    const projectTasks: Value[] = !ownTasks.length && chat?.project_id
+        ? (snapshot.tasks || []).filter((t: Value) => t.project_id === chat.project_id && activeStates.has(t.status))
+        : [];
+    const task = ownTasks[0] || projectTasks[0];
+    if (!task) {
+        dock.hidden = true;
+        dock.replaceChildren();
+        return;
+    }
+    dock.hidden = false;
+    const isRunning = runningStates.includes(task.status);
+    const tone = isRunning ? "running" : task.status === "ready" ? "ready" : "attention";
+    dock.className = `active-work-dock tone-${tone}`;
+    const calls: Value[] = (snapshot.active_activity || []).filter((c: Value) => c.task_id === task.id);
+    const live = calls[0];
+    const currentUnit = (task.units || [])[task.progress?.current_unit_index ?? task.unit_index ?? 0] || (task.units || []).slice(-1)[0];
+    const title = task.progress?.current_title || currentUnit?.title || task.goal || "Active task";
+
+    const top = node("div", "", "dock-top");
+    const left = node("div", "", "dock-summary");
+    const glyph = node("span", "", `activity-glyph ${isRunning ? "running" : ""}`);
+    glyph.setAttribute("aria-hidden", "true");
+    left.append(glyph, status(task.status), node("strong", title.length > 110 ? `${title.slice(0, 109).trimEnd()}…` : title, "dock-title"));
+    top.append(left);
+
+    const actions = node("div", "", "dock-actions");
+    const inspectBtn = node("button", inspectedTaskId === task.id ? "Hide inspector" : "Inspector", "secondary dock-btn");
+    inspectBtn.type = "button";
+    inspectBtn.onclick = () => {
+        if (inspectedTaskId === task.id) { inspectedTaskId = null; renderTaskInspector(); }
+        else openInspector(task);
+    };
+    actions.append(inspectBtn);
+    const liveApproval = task.pending_action?.kind === "tool_approval" && task.pending_action.live === true && task.pending_action.id;
+    if (isRunning && task.status !== "cancelling") {
+        const stopBtn = node("button", "Stop", "quiet dock-btn");
+        stopBtn.type = "button";
+        stopBtn.disabled = taskActions.has(operationKey(task.id));
+        stopBtn.onclick = () => runTaskAction(task.id, "harness_cancel_task");
+        actions.append(stopBtn);
+    } else if (!liveApproval && ["blocked", "interrupted", "cancelled", "waiting_for_quota", "waiting_for_approval"].includes(task.status)) {
+        const resumeBtn = node("button", "Resume", "primary dock-btn");
+        resumeBtn.type = "button";
+        resumeBtn.disabled = taskActions.has(operationKey(task.id));
+        resumeBtn.onclick = () => runTaskAction(task.id, "harness_resume_task");
+        actions.append(resumeBtn);
+    } else if (task.status === "ready") {
+        const applyBtn = node("button", "Apply changes", "primary dock-btn");
+        applyBtn.type = "button";
+        applyBtn.disabled = taskActions.has(operationKey(task.id));
+        applyBtn.onclick = () => runTaskAction(task.id, "harness_integrate_task");
+        actions.append(applyBtn);
+    }
+    top.append(actions);
+
+    const meta = node("div", "", "dock-meta");
+    const total = task.progress?.total_units || (task.units || []).length || 0;
+    const completed = task.progress?.completed_units || 0;
+    if (total > 0) {
+        const segs = node("div", "", "dock-segments");
+        const activeIndex = Math.min(task.progress?.current_unit_index ?? completed, total - 1);
+        for (let i = 0; i < total; i++) {
+            const unitState = i < completed ? "done" : i === activeIndex && isRunning ? "active" : "pending";
+            segs.append(node("span", "", `dock-seg ${unitState}`));
+        }
+        meta.append(segs, node("span", `Unit ${Math.min(activeIndex + 1, total)}/${total}`, "dock-unit-label"));
+    }
+    const liveModel = live?.observed_model || live?.model || (currentUnit?.implementer ? providerLabel(currentUnit.implementer) : "");
+    if (liveModel) meta.append(node("span", liveModel, "dock-pill"));
+    const liveText = live?.label || (task.pending_action?.reason ? String(task.pending_action.reason).split("\n")[0].slice(0, 140) : task.error ? String(task.error).split("\n")[0].slice(0, 140) : "");
+    if (liveText) meta.append(node("span", liveText, "dock-live-text"));
+    if (live?.last_update_at) {
+        const since = node("span", "", "activity-time dock-since");
+        since.dataset.activitySince = live.last_update_at;
+        since.dataset.activityPrefix = "";
+        since.dataset.activitySuffix = " ago";
+        meta.append(since);
+    }
+
+    const parts: HTMLElement[] = [top, meta];
+    if (liveApproval) {
+        const approval = task.pending_action;
+        const bar = node("div", "", "dock-approval");
+        bar.append(node("strong", `${providerLabel(approval.provider)} requests ${approval.tool_name || "an action"}`));
+        const buttons = node("div", "", "inline-actions");
+        for (const [decision, label] of [["allow", "Allow once"], ["deny", "Deny"]]) {
+            const btn = node("button", label, decision === "allow" ? "primary dock-btn" : "secondary dock-btn");
+            btn.type = "button";
+            btn.disabled = taskActions.has(operationKey(task.id));
+            btn.onclick = () => resolveApproval(task.id, approval.id, decision);
+            buttons.append(btn);
+        }
+        bar.append(buttons);
+        parts.push(bar);
+    }
+    dock.replaceChildren(...parts);
+    updateActivityTimes();
+}
+function renderTaskInspector() {
+    const panel = document.getElementById("task-inspector");
+    const body = document.getElementById("inspector-body");
+    if (!panel || !body) return;
+    if (!inspectedTaskId) {
+        panel.hidden = true;
+        return;
+    }
+    const summary = (snapshot.tasks || []).find((t: Value) => t.id === inspectedTaskId);
+    if (!summary) {
+        panel.hidden = true;
+        return;
+    }
+    panel.hidden = false;
+    const titleEl = document.getElementById("inspector-title");
+    if (titleEl) titleEl.textContent = summary.goal || "Task details";
+    const full = taskDetails.get(summary.id) || summary;
+    const diff = taskDiffs.get(summary.id);
+    const items: HTMLElement[] = [];
+
+    if (inspectorTab === "overview") {
+        const live = (snapshot.active_activity || []).find((c: Value) => c.task_id === summary.id);
+        if (live || runningStates.includes(summary.status)) {
+            items.push(activityCard(live, { title: status(summary.status).textContent || summary.status, startedAt: summary.updated_at, pending: runningStates.includes(summary.status) }));
+        }
+        const checklist = node("div", "", "inspector-checklist");
+        for (const [idx, unit] of (full.units || []).entries()) {
+            const row = node("div", "", `inspector-unit status-${unit.status || "pending"}`);
+            const mark = unit.status === "completed" ? "✓" : unit.status === "implementing" ? "●" : String(idx + 1);
+            const head = node("div", "", "inspector-unit-head");
+            head.append(node("span", mark, `inspector-mark ${unit.status || "pending"}`), node("strong", unit.title || `Unit ${idx + 1}`), status(unit.status || "pending"));
+            row.append(head);
+            if (unit.implementer) row.append(node("p", recordedTeam(unit), "work-team"));
+            if (unit.commit) row.append(node("code", String(unit.commit).slice(0, 10)));
+            checklist.append(row);
+        }
+        items.push(checklist);
+    } else if (inspectorTab === "changes") {
+        if (diff?.error) items.push(node("p", diff.error, "small-note"));
+        else if (diff) {
+            const files = node("div", "", "changed-files");
+            for (const file of diff.files || []) files.append(node("div", `${file.status || "M"}  ${file.path}`, "changed-file"));
+            items.push(files);
+            items.push(diff.diff ? renderDiff(diff.diff) : node("p", "No working changes yet.", "small-note"));
+        } else items.push(node("p", "Loading changes…", "small-note"));
+    } else if (inspectorTab === "checks") {
+        const receipts: Value[] = full.receipts || [];
+        if (!receipts.length) items.push(node("p", "No check or review receipts recorded yet.", "small-note"));
+        for (const receipt of [...receipts].reverse()) {
+            const card = node("details", "", "receipt inspector-receipt");
+            const model = receipt.details?.model || receipt.details?.requested_model || receipt.requested_model;
+            const cmd = Array.isArray(receipt.details?.argv) ? receipt.details.argv.join(" ") : "";
+            const label = [receipt.kind || receipt.role || "Receipt", cmd || (receipt.provider ? providerLabel(receipt.provider) : ""), model, receipt.status].filter(Boolean).join(" · ");
+            card.append(node("summary", label), node("pre", JSON.stringify(receipt, null, 2)));
+            items.push(card);
+        }
+    } else if (inspectorTab === "agents") {
+        const discussion: Value[] = full.discussion || [];
+        if (!discussion.length) items.push(node("p", "Worker messages appear here once agents start.", "small-note"));
+        for (const message of discussion) {
+            const entry = node("details", "", "receipt worker-inspector-entry");
+            const usage = message.metadata?.native_usage;
+            const usageText = usage && typeof usage === "object"
+                ? Object.entries(usage).map(([k, v]) => `${k.replace(/_/g, " ")}: ${Number(v).toLocaleString()}`).join(", ")
+                : "";
+            entry.append(
+                node("summary", [providerLabel(message.provider), message.model, message.role, message.direction, usageText ? `tokens (${usageText})` : ""].filter(Boolean).join(" · ")),
+                node("pre", String(message.content || ""), "worker-message-content"),
+            );
+            items.push(entry);
+        }
+    }
+    body.replaceChildren(...items);
+    updateActivityTimes();
+    renderActiveWorkDock();
+    renderTaskInspector();
 }
 function renderLiveActivity() {
     const container = $("messages");
