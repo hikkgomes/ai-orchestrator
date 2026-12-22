@@ -634,3 +634,40 @@ def test_resumed_coordinator_session_retains_recent_conversation_messages(tmp_pa
             await controller.close()
     asyncio.run(scenario())
 
+
+def test_resuming_task_from_new_chat_adopts_task_into_active_chat(tmp_path):
+    class AdoptRunner(Runner):
+        async def __call__(self, spec, request, **kwargs):
+            self.calls.append((spec, request))
+            if request.role == "coordinator" and request.schema:
+                ctx, _ = json.JSONDecoder().raw_decode(request.prompt.split("Context:\n", 1)[1])
+                tasks = ctx["tasks"]
+                if tasks and tasks[0]["status"] == "blocked":
+                    data = {"reply": "Resuming in this chat.", "action": "resume_task", "goal": "", "task_id": tasks[0]["id"], "units": []}
+                    return ProviderResult(spec.provider, spec.model or "gemini-test", request.session_id or "conv-2", json.dumps(data), data, 0)
+            if request.role == "coordinator":
+                return ProviderResult(spec.provider, spec.model or "gemini-test", request.session_id or "conv-2", "Completed in new chat.", None, 0)
+            if request.role == "implementer":
+                (request.cwd / "adopted.txt").write_text("done\n")
+                return ProviderResult(spec.provider, spec.model or "claude-test", "impl-1", json.dumps({"status": "complete", "summary": "Done.", "issues": []}), {"status": "complete", "summary": "Done.", "issues": []}, 0)
+            return await super().__call__(spec, request, **kwargs)
+
+    async def scenario():
+        runner = AdoptRunner()
+        controller, project = await setup(tmp_path, runner)
+        try:
+            old_chat = controller.create_conversation(project["id"])
+            new_chat = controller.create_conversation(project["id"])
+            task = await controller.start_task(project["id"], "Finish work", [{"title": "Finish", "reviewers": []}], conversation_id=old_chat["id"])
+            await controller.wait_idle()
+            controller.store.update_task(task["id"], status="blocked", unit_index=0, units=[{**controller.task(task["id"])["units"][0], "status": "pending"}])
+            old_updated = controller.conversation(old_chat["id"])["updated_at"]
+            await controller.send_message(new_chat["id"], "Resume it here", "adopt-1")
+            await controller.wait_idle()
+            assert controller.task(task["id"])["conversation_id"] == new_chat["id"]
+            assert controller.conversation(old_chat["id"])["updated_at"] == old_updated
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+

@@ -200,7 +200,7 @@ class Store:
         return result.lastrowid
 
     def update_task(self, task_id, **values):
-        permitted = {"status", "units", "unit_index", "worktree", "branch", "source_branch", "source_head", "base_head", "sessions", "error", "pending_action", "routing"}
+        permitted = {"status", "units", "unit_index", "worktree", "branch", "source_branch", "source_head", "base_head", "sessions", "error", "pending_action", "routing", "conversation_id"}
         if not values.keys() <= permitted:
             raise ValueError("Invalid task update")
         columns = {}

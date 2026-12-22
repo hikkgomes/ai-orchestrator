@@ -1987,6 +1987,9 @@ class Controller:
                     chosen = self._task(data["task_id"])
                     if not project or chosen["project_id"] != project["id"]:
                         raise ControllerError("The coordinator selected a task belonging to a different project.")
+                    if action in {"steer_task", "resume_task"} and chosen["conversation_id"] != conversation_id:
+                        self.store.update_task(chosen["id"], conversation_id=conversation_id)
+                        chosen = self._task(chosen["id"])
                     answering_input = chosen["status"] == "blocked" and (chosen.get("pending_action") or {}).get("kind") == "input"
                     if action == "steer_task":
                         action_result = await self.steer_task(chosen["id"], message["content"], f"message:{message_id}", _attachments=message.get("attachments"))
