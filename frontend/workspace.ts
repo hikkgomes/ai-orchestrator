@@ -258,6 +258,38 @@ function scheduleSearch() {
         }
     }, 140);
 }
+function parseDate(iso?: string | null): Date | null {
+    if (!iso) return null;
+    const date = new Date(iso);
+    return Number.isNaN(date.getTime()) ? null : date;
+}
+function dayKey(date: Date): string {
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+function formatTime(iso?: string | null): string {
+    const date = parseDate(iso);
+    return date ? date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false }) : "";
+}
+function formatDayHeading(iso?: string | null): string {
+    const date = parseDate(iso);
+    if (!date) return "";
+    const now = new Date();
+    const today = dayKey(now);
+    const yesterday = dayKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1));
+    const key = dayKey(date);
+    if (key === today) return "Today";
+    if (key === yesterday) return "Yesterday";
+    return date.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: date.getFullYear() === now.getFullYear() ? undefined : "numeric" });
+}
+function formatSidebarDate(iso?: string | null): string {
+    const date = parseDate(iso);
+    if (!date) return "";
+    const now = new Date();
+    const key = dayKey(date);
+    if (key === dayKey(now)) return formatTime(iso);
+    if (key === dayKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1))) return "Yesterday";
+    return date.toLocaleDateString("en-GB", { day: "numeric", month: "short" });
+}
 function renderNavigation() {
     scheduleSearch();
     const query = folded(queryText());
@@ -300,6 +332,16 @@ function renderNavigation() {
             const state = progress?.status || chat.status;
             const heading = node("span", "", "chat-item-heading");
             heading.append(title);
+            const dateLabel = formatSidebarDate(chat.updatedAt);
+            if (dateLabel) {
+                const time = node("time", dateLabel, "chat-time");
+                const full = parseDate(chat.updatedAt);
+                if (full) {
+                    time.dateTime = chat.updatedAt;
+                    time.title = full.toLocaleString("en-GB");
+                }
+                heading.append(time);
+            }
             if ([...runningStates, "processing", "blocked", "interrupted", "ready", "waiting_for_quota", "waiting_for_approval"].includes(state)) {
                 const dot = status(state);
                 dot.title = dot.textContent || "";
@@ -412,7 +454,7 @@ function renderHeader() {
     const external = chat?.provider === "external";
     voice.setBlocked(external || sending.has(operationKey(drafts.active)));
     $<HTMLTextAreaElement>("message-input").disabled = external;
-    $<HTMLTextAreaElement>("message-input").placeholder = external ? "Continue in this chat's original interface." : "Message Gemini…";
+    $<HTMLTextAreaElement>("message-input").placeholder = external ? "Continue in this chat's original interface." : "Message Neon…";
     $<HTMLButtonElement>("send-message").disabled = external || voice.isRecording || sending.has(operationKey(drafts.active)) || (!draft.message.trim() && !draft.attachments.length) || Boolean(uploading.get(operationKey(drafts.active)));
     $("project-chip-label").textContent = project?.name || "Add project";
     $("project-chip").classList.toggle("attached", Boolean(project));
@@ -425,7 +467,7 @@ function renderHeader() {
     $("prompt-chip").classList.toggle("customised", Boolean(draft.promptOverrides));
     $("prompt-chip-label").textContent = draft.promptOverrides ? "Message override" : "This message";
     $("draft-status").textContent = sending.has(operationKey(drafts.active)) ? "Sending…" : draft.message ? "Draft saved" : "";
-    $("composer-hint").textContent = external ? "Start a new chat to talk to Gemini here." : "Enter to send · Shift + Enter for a new line";
+    $("composer-hint").textContent = external ? "Start a new chat to talk to Neon here." : "Enter to send · Shift + Enter for a new line";
     $("project-context").textContent = project ? "" : "Project optional";
     renderAttachments();
 }
@@ -434,7 +476,7 @@ function renderWelcome() {
     const welcome = node("section", "", "welcome");
     const mark = node("div", "", "welcome-mark");
     mark.append(icon("spark"));
-    welcome.append(mark, node("h2", "What’s on your mind?"), node("p", "Talk it through with Gemini. Tell it what you want to understand, build or change."));
+    welcome.append(mark, node("h2", "What’s on your mind?"), node("p", "Talk it through with Neon. Tell it what you want to understand, build or change."));
     $("messages").replaceChildren(welcome);
     $("messages").parentElement!.classList.add("empty-chat");
 }
@@ -459,9 +501,38 @@ function renderConversation() {
     const oldScroll = container.scrollTop;
     container.parentElement!.classList.remove("empty-chat");
     container.replaceChildren();
+    const otherProjectTasks: Value[] = chat?.project_id
+        ? (snapshot.tasks || []).filter((task: Value) => task.project_id === chat.project_id && task.conversation_id !== drafts.active && [...runningStates, "blocked", "waiting_for_quota", "waiting_for_approval"].includes(task.status))
+        : [];
     const items = [...messages.map((message: Value, index: number) => ({ kind: "message", value: message, date: message.created_at || "", index })), ...tasks.map((task, index) => ({ kind: "work", value: task, date: task.created_at || "", index: messages.length + index }))];
     items.sort((a, b) => a.date.localeCompare(b.date) || a.index - b.index);
+    for (const active of otherProjectTasks.slice(0, 1)) {
+        const banner = node("aside", "", "project-task-banner");
+        const top = node("div", "", "project-task-banner-top");
+        top.append(status(active.status), node("strong", active.goal || "Project task"));
+        if (active.conversation_id) {
+            const jump = node("button", "Open task chat", "quiet");
+            jump.type = "button";
+            jump.onclick = () => { void selectChat(active.conversation_id); };
+            top.append(jump);
+        }
+        banner.append(top);
+        const detail = active.pending_action?.reason || active.error;
+        if (detail) banner.append(node("p", String(detail).split("\n")[0].slice(0, 220), "small-note"));
+        container.append(banner);
+    }
+    let lastDay = "";
     for (const item of items) {
+        const parsed = parseDate(item.date);
+        if (parsed) {
+            const currentDay = dayKey(parsed);
+            if (currentDay !== lastDay) {
+                lastDay = currentDay;
+                const divider = node("div", "", "day-divider");
+                divider.append(node("span", formatDayHeading(item.date)));
+                container.append(divider);
+            }
+        }
         if (item.kind === "work") {
             container.append(renderWork(item.value));
             continue;
@@ -474,6 +545,16 @@ function renderConversation() {
         const label = node("div", author, "message-label");
         if (role === "assistant")
             label.prepend(icon("spark"));
+        const stamp = formatTime(message.created_at);
+        if (stamp) {
+            const time = node("time", stamp, "message-time");
+            const full = parseDate(message.created_at);
+            if (full) {
+                time.dateTime = message.created_at;
+                time.title = full.toLocaleString("en-GB");
+            }
+            label.append(time);
+        }
         if (message.status && message.status !== "completed")
             label.append(status(message.status));
         const attachments = message.attachments || message.metadata?.attachments || [];

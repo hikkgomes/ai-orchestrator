@@ -957,6 +957,14 @@ class Controller:
                               "OR (status='waiting_for_approval' AND json_extract(pending_action_json,'$.live')=1) "
                               "THEN 0 ELSE 1 END, created_at DESC,id DESC LIMIT 1", (message["conversation_id"],))
         if not task:
+            conversation = self.store.one("SELECT project_id FROM conversations WHERE id=?", (message["conversation_id"],))
+            if conversation and conversation.get("project_id"):
+                task = self.store.one(
+                    "SELECT * FROM tasks WHERE project_id=? AND status IN ('queued','planning','discussing','implementing','validating','reviewing','cancelling','waiting_for_quota','waiting_for_approval','blocked','interrupted') "
+                    "ORDER BY updated_at DESC, id DESC LIMIT 1",
+                    (conversation["project_id"],),
+                )
+        if not task:
             return False
         key = f"message:{message['id']}"
         if key in self._jobs:
@@ -1847,8 +1855,10 @@ class Controller:
                     own = own or next((task for task in tasks if task["conversation_id"] == conversation_id), None)
                     for task in tasks:
                         if task["conversation_id"] == conversation_id or task["status"] in ACTIVE_STATES:
-                            current_tasks.append(self._progress_evidence(task) if own and task["id"] == own["id"] else
-                                                 {key: task[key] for key in ("id", "goal", "status", "progress")})
+                            evidence = self._progress_evidence(task)
+                            if task["conversation_id"] != conversation_id:
+                                evidence["from_another_chat"] = True
+                            current_tasks.append(evidence)
                 context = {
                     "project": project["path"] if project else None,
                     "routing": snapshot["settings"]["routing"], "model_pins": snapshot["settings"]["providers"],
