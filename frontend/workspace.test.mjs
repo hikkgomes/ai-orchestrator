@@ -1734,3 +1734,24 @@ test('Android app leaves notifications to its native listener', async () => {
         assert.equal(f.document.querySelector('#notification-settings').hidden, true);
     } finally { f.close(); }
 });
+
+test('active work dock stays visible above composer and opens the tabbed task inspector', async () => {
+    const state = {
+        projects: [{ id: 'p1', name: 'Trading Bot', path: '/repo/trading' }],
+        conversations: [{ id: 'c1', project_id: 'p1', title: 'Live work chat', provider: 'agy', updated_at: '2026-12-24T20:00:00Z', messages: [{ id: 1, role: 'user', content: 'Build it', status: 'completed', created_at: '2026-12-24T20:00:00Z' }] }],
+        tasks: [{ id: 't1', conversation_id: 'c1', project_id: 'p1', goal: 'Stabilise core crate', status: 'implementing', unit_index: 0, progress: { total_units: 4, completed_units: 0, current_unit_index: 0, current_title: 'Core crate fixes' }, units: [{ title: 'Core crate fixes', status: 'implementing', implementer: 'claude' }] }],
+        active_activity: [{ id: 'a1', task_id: 't1', conversation_id: 'c1', provider: 'claude', role: 'implementer', model: 'sonnet', label: 'Running cargo test', updates: 5, started_at: '2026-12-24T20:01:00Z', last_update_at: '2026-12-24T20:02:00Z' }],
+    };
+    const f = await fixture({ state });
+    try {
+        await select(f, 'Live work chat');
+        await until(() => !f.document.querySelector('#active-work-dock').hidden);
+        const dock = f.document.querySelector('#active-work-dock');
+        assert.match(dock.textContent, /Core crate fixes/);
+        assert.match(dock.textContent, /Unit 1\/4/);
+        assert.match(dock.textContent, /Running cargo test/);
+        dock.querySelector('button.dock-btn').click();
+        await until(() => !f.document.querySelector('#task-inspector').hidden);
+        assert.match(f.document.querySelector('#inspector-title').textContent, /Stabilise core crate/);
+    } finally { f.close(); }
+});

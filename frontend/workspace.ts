@@ -845,10 +845,10 @@ function renderTaskInspector() {
     }
     body.replaceChildren(...items);
     updateActivityTimes();
-    renderActiveWorkDock();
-    renderTaskInspector();
 }
 function renderLiveActivity() {
+    renderActiveWorkDock();
+    renderTaskInspector();
     const container = $("messages");
     const chat = conversation?.id === drafts.active ? conversation : null;
     const calls: Value[] = (snapshot.active_activity || []).filter((call: Value) => call.conversation_id === drafts.active);
