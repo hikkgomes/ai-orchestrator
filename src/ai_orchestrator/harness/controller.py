@@ -429,7 +429,7 @@ class Controller:
             await self._stop_recorded_processes(task["id"])
             self.store.update_task(task["id"], pending_action=None)
             self._state(task["id"], "cancelled", "Cancelled. Worktree and history were retained.")
-        for task in self.store.all("SELECT * FROM tasks WHERE status IN ('planning','discussing','implementing','validating','reviewing') OR (status='interrupted' AND error LIKE 'Controller stopped.%') OR (status='waiting_for_approval' AND id IN (SELECT task_id FROM approvals WHERE status='pending'))"):
+        for task in self.store.all("SELECT * FROM tasks WHERE status IN ('planning','discussing','implementing','validating','reviewing','interrupted') OR (status='waiting_for_approval' AND id IN (SELECT task_id FROM approvals WHERE status='pending'))"):
             await self._stop_recorded_processes(task["id"])
             self.store.update_task(task["id"], pending_action=None)
             if await self._heal_missing_worktree(task):
