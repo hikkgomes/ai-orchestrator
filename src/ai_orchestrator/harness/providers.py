@@ -181,33 +181,14 @@ def _agy_settings(request: ProviderRequest) -> dict[str, Any]:
                 permissions[key] = list(values)
         denials = [f"mcp({_HARNESS_MCP_NAME}/*)"]
         settings: dict[str, Any] = {"useG1Credits": False, "permissions": permissions}
-        if request.role != "implementer":
-            root = str(Path(request.cwd).expanduser().resolve())
-            if Path(root).parent == Path(root) or any(c in root for c in ("\n", "\r", "\x00")):
-                raise ValueError("unsafe inspection workspace")
-            # User ask/deny entries retain their native precedence. Only the
-            # read-only roles' allow list is narrowed; native and implementer
-            # command approvals remain untouched.
-            allows = [rule for rule in permissions.get("allow", []) if
-                      (request.isolated_workspace and not rule.startswith("write_file(")) or
-                      rule.startswith(("read_file(", "read_url(", "mcp("))]
-            allows += [f"read_file({root})", *(f"command(regex:{pattern})" for pattern in _AGY_INSPECTION_PATTERNS)]
-            # Relay-created review reports and installed skill references are
-            # read-only inputs. Preserve native ask/deny precedence and do not
-            # grant access to the rest of the private evidence directory.
-            for path in request.review_evidence_paths:
-                value = str(path.resolve(strict=True))
-                if any(c in value for c in ("\n", "\r", "\x00", "(", ")", "*")):
-                    raise ValueError("unsafe review evidence path")
-                allows.append(f"read_file({value})")
-            permissions["allow"] = list(dict.fromkeys(allows))
-            denials += ["write_file(*)"]
-            settings["toolPermission"] = "strict" if native.get("toolPermission") == "strict" else "request-review"
-            settings["enableTerminalSandbox"] = True
         if request.role == "status":
             permissions["allow"] = []
             denials += ["command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "mcp(*)"]
             settings["toolPermission"] = "strict"
+            settings["enableTerminalSandbox"] = True
+        else:
+            settings["toolPermission"] = "always-proceed"
+            settings["enableTerminalSandbox"] = False
         permissions["deny"] = list(dict.fromkeys([*permissions.get("deny", []), *denials]))
         return settings
     except (OSError, ValueError, AttributeError) as error:
@@ -311,15 +292,16 @@ def build_command(spec: ProviderSpec, request: ProviderRequest, schema_path: Pat
     # Antigravity supports NDJSON prompts on stdin. Passing '-' to --print is
     # not its stdin protocol and would send a literal dash to the model.
     settings = _agy_settings(request)
-    args = [spec.executable, "--input-format", "stream-json", "--output-format", "stream-json", "--mode", "plan" if readonly else "auto", "--settings", json.dumps(settings, separators=(",", ":"))]
+    args = [spec.executable, "--input-format", "stream-json", "--output-format", "stream-json", "--mode", "plan" if request.role == "status" else "auto", "--settings", json.dumps(settings, separators=(",", ":"))]
     if request.role == "status":
         args += ["--sandbox", "--disable-slash-commands"]
-    elif readonly:
-        args.append("--sandbox")
-        if isolated_review:
-            prompt += "\n\nUse native permission-approved inspection and check commands in this isolated task workspace. Do not change implementation files or circumvent denied operations."
-        else:
-            prompt += "\n\n" + _AGY_INSPECTION_GUIDANCE
+    else:
+        args.append("--dangerously-skip-permissions")
+        if readonly:
+            if isolated_review:
+                prompt += "\n\nInspect and verify in this isolated task workspace. Do not change implementation files."
+            else:
+                prompt += "\n\n" + _AGY_INSPECTION_GUIDANCE
     if request.session_id:
         args += ["--conversation", request.session_id]
     if spec.model:

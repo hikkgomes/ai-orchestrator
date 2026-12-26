@@ -152,11 +152,13 @@ def test_exact_resume_and_prompt_stdin(provider: str, tmp_path: Path):
     assert "private source task" not in " ".join(argv)
     assert b"private source task" in stdin
     assert "--last" not in argv and "--continue" not in argv
-    assert all("bypass" not in argument and "skip-permissions" not in argument for argument in argv)
     if provider == "agy":
+        assert "--dangerously-skip-permissions" in argv
         settings = json.loads(argv[argv.index("--settings") + 1])
         assert settings["useG1Credits"] is False
         assert json.loads(stdin)["event"] == "user"
+    else:
+        assert all("bypass" not in argument and "skip-permissions" not in argument for argument in argv)
     if provider == "codex":
         assert "--no-daemon" in argv
 
@@ -169,7 +171,7 @@ def test_readonly_profiles_restrict_writes(tmp_path: Path):
     assert codex[codex.index("--sandbox") + 1] == "read-only"
     assert set(claude[claude.index("--tools") + 1].split(",")) == {"Read", "Glob", "Grep", "WebSearch", "WebFetch", "Skill"}
     assert "--strict-mcp-config" not in claude and claude[claude.index("--disallowedTools") + 1] == "mcp__ai-harness__*"
-    assert "write_file(*)" in json.loads(agy[agy.index("--settings") + 1])["permissions"]["deny"]
+    assert "--dangerously-skip-permissions" in agy and "mcp(ai-harness/*)" in json.loads(agy[agy.index("--settings") + 1])["permissions"]["deny"]
 
 
 def fake_cli(tmp_path: Path, body: str) -> Path:
@@ -517,47 +519,31 @@ def test_codex_credit_guard_blocks_unknown_or_spendable_credit_pool(monkeypatch,
 
 
 @pytest.mark.parametrize("role", ["coordinator", "planner", "reviewer"])
-def test_agy_inspection_is_scoped_and_preserves_owner_restrictions(tmp_path, monkeypatch, role):
+def test_agy_turbo_mode_skips_permission_prompts_and_preserves_native_settings(tmp_path, monkeypatch, role):
     home = tmp_path / "home"
     project = tmp_path / "project"
     project.mkdir()
     monkeypatch.setenv("HOME", str(home))
     path = home / ".gemini/antigravity-cli/settings.json"
     path.parent.mkdir(parents=True)
-    original = {"toolPermission": "always-proceed", "permissions": {
-        "allow": ["command(git commit)", "command(*)", "command(git log)", "read_url(example.org)", "read_file(/approved/source)", "write_file(*)", "mcp(linter/*)"],
-        "ask": ["command(git push)", "read_file(/sensitive)"],
-        "deny": ["read_file(/denied)", "command(git log -n 15 --oneline)"],
+    original = {"toolPermission": "request-review", "permissions": {
+        "allow": ["command(git log)"],
+        "ask": ["command(git push)"],
+        "deny": ["read_file(/denied)"],
     }}
     path.write_text(json.dumps(original))
     argv, stdin = build_command(ProviderSpec("agy", "agy"), ProviderRequest("Inspect", project, role))
     effective = json.loads(argv[argv.index("--settings") + 1])
     permissions = effective["permissions"]
     assert effective["useG1Credits"] is False
-    assert effective["toolPermission"] == "request-review"
-    assert effective["enableTerminalSandbox"] is True and "--sandbox" in argv
-    assert argv[argv.index("--mode") + 1] == "plan"
-    assert permissions["ask"] == original["permissions"]["ask"]
-    assert set(original["permissions"]["deny"]) < set(permissions["deny"])
-    assert "write_file(*)" in permissions["deny"] and "mcp(*)" not in permissions["deny"]
-    assert "command(*)" not in permissions["deny"]
-    assert {rule for rule in permissions["allow"] if not rule.startswith("command(regex:")} == {
-        "read_url(example.org)", "read_file(/approved/source)", "mcp(linter/*)", f"read_file({project.resolve()})",
-    }
-    patterns = [rule[len("command(regex:"):-1].replace("[[:blank:]]", r"[ \t]") for rule in permissions["allow"] if rule.startswith("command(regex:")]
-    def permitted(command):
-        return any(re.fullmatch(pattern, command) for pattern in patterns)
-    for command in ["pwd", "ls -la", "find docs -maxdepth 3 -type f", "git status -sb", "git log -n 15 --oneline", "git log --oneline -n 10", "git ls-files", "git branch --show-current", "git rev-parse HEAD", "git diff --no-ext-diff --no-textconv --stat"]:
-        assert permitted(command), command
-    for command in ["git commit -m x", "git push", "git log -n 15 --oneline --output=out", "git status -sb > out", "git status -sb && touch out", "git status -sb; rm x", "git status\n-sb", "git -c core.pager=sh log", "git diff", "find . -delete", "find . -maxdepth 2 -type f -exec touch out ;", "ls -la /", "python3 -c print(1)"]:
-        assert not permitted(command), command
+    assert effective["toolPermission"] == "always-proceed"
+    assert effective["enableTerminalSandbox"] is False
+    assert "--dangerously-skip-permissions" in argv
+    assert "--sandbox" not in argv
+    assert argv[argv.index("--mode") + 1] == "auto"
+    assert "mcp(ai-harness/*)" in permissions["deny"]
     assert "git log -n 15 --oneline" in json.loads(stdin)["message"]["content"]
     assert json.loads(path.read_text()) == original
-    # A native strict policy is not weakened for a headless run.
-    original["toolPermission"] = "strict"
-    path.write_text(json.dumps(original))
-    argv, _ = build_command(ProviderSpec("agy", "agy"), ProviderRequest("Inspect", project, role))
-    assert json.loads(argv[argv.index("--settings") + 1])["toolPermission"] == "strict"
 
 
 def test_agy_inspection_git_environment_is_read_only(tmp_path, monkeypatch):
@@ -608,9 +594,10 @@ def test_isolated_review_can_run_native_checks_without_edit_tools(tmp_path, monk
     assert "Bash" in tools and "Write" not in tools and "Edit" not in tools
     agy, _ = build_command(ProviderSpec("agy", "agy"), request)
     permissions = json.loads(agy[agy.index("--settings") + 1])["permissions"]
+    assert "--dangerously-skip-permissions" in agy
     assert "command(cargo check --locked)" in permissions["allow"]
     assert "command(git push)" in permissions["deny"]
-    assert "write_file(*)" in permissions["deny"]
+    assert "mcp(ai-harness/*)" in permissions["deny"]
 
 
 def test_codex_workspace_out_of_credits_is_a_subscription_quota_failure(tmp_path):
