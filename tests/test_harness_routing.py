@@ -249,10 +249,13 @@ def test_separate_projects_run_concurrently_and_queued_cancel_is_immediate(tmp_p
             assert set(state["running_task_ids"]) == {one["id"], two["id"]}
             assert state["queued_task_ids"] == [queued["id"]]
             assert next(item for item in state["providers"] if item["provider"] == "claude")["active_calls"] == 2
-            with pytest.raises(BusyProject):
-                await controller.start_task(first["id"], "Overlapping work")
+            same_repo = await controller.start_task(first["id"], "Parallel work on first project")
+            assert same_repo["id"] != one["id"]
+            assert same_repo["status"] == "queued"
             stopped = await asyncio.wait_for(controller.cancel_task(queued["id"]), 1)
             assert stopped["status"] == "cancelled" and not stopped["worktree"]
+            stopped_same = await asyncio.wait_for(controller.cancel_task(same_repo["id"]), 1)
+            assert stopped_same["status"] == "cancelled" and not stopped_same["worktree"]
             runner.release.set()
             await controller.wait_idle()
             assert controller.task(one["id"])["status"] == controller.task(two["id"])["status"] == "ready"

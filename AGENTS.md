@@ -22,7 +22,7 @@ Preserve user changes and isolate parallel writers. Workers follow their assigne
 
 The controller owns execution. Markdown instructions guide model judgement and communication; they do not count as enforcement. Distinguish tested local code from pending deployment or production acceptance.
 
-Keep one authoritative task owner per underlying Git repository across execution nodes. Preserve exact provider sessions, idempotency and recovery. Persist session and project state, not personal or cross-project memory. Exploratory ideas remain proposals until adopted. Do not import unrelated history into routing or prompts.
+Isolate parallel tasks in separate Git worktrees and serialise shared integration per underlying Git repository. Preserve exact provider sessions, idempotency and recovery. Persist session and project state, not personal or cross-project memory. Exploratory ideas remain proposals until adopted. Do not import unrelated history into routing or prompts.
 
 Remote access requires authentication and the same approval boundaries as local access. Keep administrative credentials and connection grants out of public responses. Registered folders are not an OS sandbox; project tests run with the execution user's permissions.
 

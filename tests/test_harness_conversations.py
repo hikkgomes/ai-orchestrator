@@ -671,39 +671,34 @@ def test_resuming_task_from_new_chat_adopts_task_into_active_chat(tmp_path):
     asyncio.run(scenario())
 
 
-def test_busy_project_start_task_retries_coordinator_instead_of_blocking_chat(tmp_path):
-    class BusyFallbackRunner(Runner):
-        def __init__(self):
-            super().__init__()
-            self.coord_turns = 0
-
+def test_parallel_tasks_can_start_on_same_project_from_chat(tmp_path):
+    class ParallelChatRunner(Runner):
         async def __call__(self, spec, request, **kwargs):
             self.calls.append((spec, request))
             if request.role == "coordinator" and request.schema:
-                self.coord_turns += 1
-                if self.coord_turns == 1:
-                    data = {"reply": "Starting another run.", "action": "start_task", "goal": "Duplicate", "task_id": "", "units": [{"title": "Dup", "instructions": "Dup", "complexity": "standard", "files": [], "checks": [], "implementer": "claude", "reviewers": [], "routing_reason": "test"}]}
-                    return ProviderResult(spec.provider, spec.model or "gemini-test", "conv-busy-1", json.dumps(data), data, 0)
-                assert "already owns this project" in request.prompt
-                data = {"reply": "The existing task is still active; tell me if you want to cancel it.", "action": "none", "goal": "", "task_id": "", "units": []}
-                return ProviderResult(spec.provider, spec.model or "gemini-test", request.session_id or "conv-busy-1", json.dumps(data), data, 0)
+                data = {"reply": "Starting parallel run.", "action": "start_task", "goal": "Parallel work", "task_id": "", "units": [{"title": "Parallel unit", "instructions": "Write parallel file", "complexity": "standard", "files": ["parallel.txt"], "checks": [], "implementer": "claude", "reviewers": [], "routing_reason": "test"}]}
+                return ProviderResult(spec.provider, spec.model or "gemini-test", request.session_id or "conv-par-1", json.dumps(data), data, 0)
+            if request.role == "implementer":
+                name = "parallel.txt" if "parallel" in request.prompt.lower() else "first.txt"
+                (request.cwd / name).write_text("ok\n")
+                return ProviderResult(spec.provider, spec.model or "claude-test", "impl-par", json.dumps({"status": "complete", "summary": "Done.", "issues": []}), {"status": "complete", "summary": "Done.", "issues": []}, 0)
             return await super().__call__(spec, request, **kwargs)
 
     async def scenario():
-        runner = BusyFallbackRunner()
+        runner = ParallelChatRunner()
         controller, project = await setup(tmp_path, runner)
         try:
             chat = controller.create_conversation(project["id"])
-            task = await controller.start_task(project["id"], "Original work", [{"title": "Unit 1", "reviewers": []}], conversation_id=chat["id"])
+            first = await controller.start_task(project["id"], "Original work", [{"title": "Unit 1", "reviewers": []}], conversation_id=chat["id"])
             await controller.wait_idle()
-            controller.store.update_task(task["id"], status="implementing", unit_index=0)
-            await controller.send_message(chat["id"], "Excuse me?", "busy-1")
+            controller.store.update_task(first["id"], status="implementing", unit_index=0)
+            await controller.send_message(chat["id"], "Start independent parallel work", "par-1")
             await controller.wait_idle()
-            messages = controller.conversation(chat["id"])["messages"]
-            assert messages[-1]["role"] == "assistant"
-            assert "existing task is still active" in messages[-1]["content"]
-            assert not any("Another task already owns this project" in m["content"] for m in messages)
-            assert runner.coord_turns == 2
+            tasks = controller.tasks(project["id"])
+            assert len(tasks) == 2
+            second = next(t for t in tasks if t["id"] != first["id"])
+            assert second["status"] == "integrated"
+            assert second["worktree"] != first["worktree"]
         finally:
             await controller.close()
     asyncio.run(scenario())

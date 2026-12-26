@@ -329,17 +329,22 @@ def test_validation_mutation_does_not_get_accepted(tmp_path, repository):
     run(scenario())
 
 
-def test_idempotent_request_and_repository_ownership(tmp_path, repository):
+def test_idempotent_request_and_parallel_repository_worktrees(tmp_path, repository):
     async def scenario():
         controller, project = await setup(tmp_path, repository, Worker())
         try:
             first = await controller.start_task(project["id"], "One change", request_id="same")
             duplicate = await controller.start_task(project["id"], "One change", request_id="same")
             assert first["id"] == duplicate["id"]
-            with pytest.raises(BusyProject):
-                await controller.start_task(project["id"], "Another change", request_id="other")
+            second = await controller.start_task(project["id"], "Another change", request_id="other")
+            assert second["id"] != first["id"]
             await controller.wait_idle()
-            assert len(controller.tasks()) == 1
+            done_first = controller.task(first["id"])
+            done_second = controller.task(second["id"])
+            assert done_first["status"] == "ready"
+            assert done_second["status"] == "ready"
+            assert done_first["worktree"] != done_second["worktree"]
+            assert len(controller.tasks()) == 2
         finally:
             await controller.close()
     run(scenario())
