@@ -22,7 +22,7 @@ from filelock import FileLock, Timeout as LockTimeout
 
 from .activity import activity_age, activity_detail, activity_event, progress_enquiry, record_activity
 from .config import ConfigError, authorised_check, discover_checks, instructions, load_config, validate_check
-from .chat_settings import conversation_options, effective_config, human_title, model_options, unit_profiles, validate_settings
+from .chat_settings import conversation_options, effective_config, human_title, model_options, resolve_profile, unit_profiles, validate_settings
 from .knowledge import Knowledge
 from .dissect import Dissect, DissectError, DissectTimeout, ReviewEvidence
 from .providers import brief_planner, native_usage
@@ -131,6 +131,20 @@ COORDINATOR_SCHEMA = {
         "review_scope": {"type": "string", "enum": ["diff", "full"], "description": "For a read-only review request: diff for changes; full for an audit of existing code."},
         "review_base": {"type": "string", "description": "For a diff review, an explicit Git base ref; HEAD for uncommitted changes only. Leave empty for the default branch comparison."},
         "delivery": {"type": "string", "enum": ["apply", "ready"], "description": "Apply verified local changes automatically by default (apply). Use ready only when the user explicitly asks for a separate branch or review before applying."},
+        "cancel_task_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional list of task IDs in this project to cancel before executing the primary action."},
+        "additional_tasks": {
+            "type": "array",
+            "description": "Optional additional parallel top-level tasks to launch alongside action=start_task in the same project.",
+            "items": {
+                "type": "object", "additionalProperties": False,
+                "properties": {
+                    "goal": {"type": "string"},
+                    "units": {"type": "array", "items": UNIT_SCHEMA},
+                    "delivery": {"type": "string", "enum": ["apply", "ready"]},
+                },
+                "required": ["goal", "units"],
+            },
+        },
     }, "required": ["reply", "action", "goal", "task_id", "units"],
 }
 
@@ -372,6 +386,34 @@ class Controller:
         self._maintenance: set[asyncio.Task] = set()
         self._approval_waiters: dict[str, asyncio.Future] = {}
 
+    async def _heal_missing_worktree(self, task: dict) -> bool:
+        """Recover a missing worktree from its saved branch if it has commits, else auto-cancel."""
+        worktree = task.get("worktree")
+        if not worktree or Path(worktree).is_dir():
+            return True
+        project = self.store.one("SELECT * FROM projects WHERE id=?", (task["project_id"],))
+        branch = task.get("branch")
+        base_head = task.get("base_head")
+        if project and branch and Path(project["path"]).is_dir():
+            source = Path(project["path"])
+            try:
+                rev_range = f"{base_head}..{branch}" if base_head else branch
+                count = int(git(source, "rev-list", "--count", rev_range).decode().strip() or "0")
+                if count > 0:
+                    async with self._repo_locks.setdefault(project["common_dir"], asyncio.Lock()):
+                        if not Path(worktree).is_dir():
+                            Path(worktree).parent.mkdir(parents=True, exist_ok=True)
+                            with contextlib.suppress(WorkspaceError):
+                                git(source, "worktree", "prune")
+                            git(source, "worktree", "add", str(worktree), branch)
+                    self.store.event("worktree.recovered", task_id=task["id"], conversation_id=task["conversation_id"], data={"worktree": worktree, "branch": branch, "commits": count})
+                    return True
+            except (WorkspaceError, ValueError):
+                pass
+        self.store.update_task(task["id"], pending_action=None)
+        self._state(task["id"], "cancelled", "Cancelled automatically: task worktree was missing with no committed increments.")
+        return False
+
     async def start(self) -> None:
         if self._started:
             return
@@ -383,19 +425,26 @@ class Controller:
         self._closing = False
         if self._discover_models:
             await self.models.refresh(self.config)
-        for task in self.store.all("SELECT * FROM tasks WHERE status IN ('planning','discussing','implementing','validating','reviewing','cancelling') OR (status='waiting_for_approval' AND id IN (SELECT task_id FROM approvals WHERE status='pending'))"):
+        for task in self.store.all("SELECT * FROM tasks WHERE status='cancelling'"):
             await self._stop_recorded_processes(task["id"])
-            self._state(task["id"], "interrupted", "Controller restarted. Work and sessions were preserved; resume this task to continue.")
             self.store.update_task(task["id"], pending_action=None)
+            self._state(task["id"], "cancelled", "Cancelled. Worktree and history were retained.")
+        for task in self.store.all("SELECT * FROM tasks WHERE status IN ('planning','discussing','implementing','validating','reviewing') OR (status='interrupted' AND error LIKE 'Controller stopped.%') OR (status='waiting_for_approval' AND id IN (SELECT task_id FROM approvals WHERE status='pending'))"):
+            await self._stop_recorded_processes(task["id"])
+            self.store.update_task(task["id"], pending_action=None)
+            if await self._heal_missing_worktree(task):
+                self._state(task["id"], "queued")
         self.store.execute("UPDATE approvals SET status='interrupted',resolved_at=? WHERE status='pending'", (now(),))
+        for task in self.store.all("SELECT * FROM tasks WHERE status IN ('blocked','interrupted') AND worktree IS NOT NULL"):
+            await self._heal_missing_worktree(task)
         for conversation in self.store.all("SELECT DISTINCT conversation_id FROM messages WHERE status='processing'"):
             await self._stop_recorded_processes(conversation_id=conversation["conversation_id"])
-        self.store.execute("UPDATE messages SET status='interrupted' WHERE status='processing'")
+        self.store.execute("UPDATE messages SET status='queued' WHERE status='processing'")
         for task in self.store.all("SELECT * FROM tasks WHERE status='queued'"):
             self._schedule(task["id"])
         for task in self.store.all("SELECT * FROM tasks WHERE status='waiting_for_quota'"):
-            if (task.get("pending_action") or {}).get("retry_at"):
-                self._queue_retry(task["id"], task["pending_action"]["retry_at"])
+            retry_at = (task.get("pending_action") or {}).get("retry_at") or now()
+            self._queue_retry(task["id"], retry_at)
         for message in self.store.all("SELECT * FROM messages WHERE status='queued' ORDER BY id"):
             self._schedule_message(message["id"], message["conversation_id"])
         for message in self.store.all("SELECT * FROM messages WHERE role='user' AND status='waiting_for_quota' ORDER BY id"):
@@ -691,8 +740,8 @@ class Controller:
                 raise ControllerError("Only the latest message in this chat can be retried.")
             if latest["status"] in {"queued", "processing"}:
                 return {"conversation_id": conversation_id, "message_id": message_id, "status": latest["status"]}
-            if latest["status"] != "blocked" or not self._conversation_permission_blocker(conversation_id, message_id):
-                raise ControllerError("This message is no longer waiting on a permission blocker.")
+            if latest["status"] not in {"blocked", "interrupted"}:
+                raise ControllerError("This message is no longer blocked or interrupted.")
             if f"message:{message_id}" in self._jobs:
                 raise ControllerError("The previous invocation is still closing. Retry after it stops.")
             execution = latest.get("execution") or {}
@@ -1318,6 +1367,8 @@ class Controller:
             raise ControllerError("Only blocked, interrupted or cancelled tasks can be resumed.")
         if not running:
             await self._stop_recorded_processes(task_id)
+        if not await self._heal_missing_worktree(task):
+            return self.task(task_id)
         units = task["units"]
         if task["unit_index"] < len(units):
             unit = units[task["unit_index"]]
@@ -1918,6 +1969,12 @@ class Controller:
                 data = result.data
                 action = data["action"]
                 action_result = None
+                if project and data.get("cancel_task_ids"):
+                    for cid in data["cancel_task_ids"]:
+                        if isinstance(cid, str) and cid:
+                            target = self.store.one("SELECT id,project_id FROM tasks WHERE id=?", (cid,))
+                            if target and target["project_id"] == project["id"]:
+                                await self.cancel_task(cid)
                 if action == "start_task":
                     if not project:
                         raise ControllerError("Choose a project folder before starting implementation. Your conversation is saved.")
@@ -1945,6 +2002,9 @@ class Controller:
                         action = data["action"]
                         if action == "start_task":
                             raise
+                    for extra_index, extra in enumerate(data.get("additional_tasks") or [], start=1):
+                        if isinstance(extra, dict) and extra.get("goal"):
+                            await self.start_task(project["id"], extra["goal"], extra.get("units") or [], conversation_id, f"message:{message_id}:extra:{extra_index}", _routing_snapshot=knowledge, _config_snapshot=config, _source_message_id=message_id, _delivery=extra.get("delivery", data.get("delivery", "apply")))
                 if action == "consult":
                     consult = data.get("consult")
                     if not isinstance(consult, dict) or not consult.get("provider") or not str(consult.get("question", "")).strip():
@@ -2019,7 +2079,7 @@ class Controller:
                     answering_input = chosen["status"] == "blocked" and (chosen.get("pending_action") or {}).get("kind") == "input"
                     if action == "steer_task":
                         action_result = await self.steer_task(chosen["id"], message["content"], f"message:{message_id}", _attachments=message.get("attachments"))
-                        if answering_input:
+                        if answering_input or chosen["status"] in {"blocked", "interrupted", "waiting_for_quota"}:
                             action_result = await self.resume_task(chosen["id"])
                     elif action == "cancel_task":
                         action_result = await self.cancel_task(chosen["id"])
@@ -2436,7 +2496,10 @@ class Controller:
                     task = self._task(task_id)
                 root = Path(task["worktree"])
                 if not root.is_dir():
-                    raise ControllerError("The preserved task worktree is missing.")
+                    if not await self._heal_missing_worktree(task):
+                        return
+                    task = self._task(task_id)
+                    root = Path(task["worktree"])
                 self._route_validation(task, project, root)
                 while True:
                     task = self._task(task_id)
@@ -2705,14 +2768,13 @@ class Controller:
                 and not _gemini_auth_startup(error)
                 and getattr(error, "provider", "") not in {"", task["config"]["roles"]["coordinator"]}
                 and task["unit_index"] < len(task["units"])
-                and task["units"][task["unit_index"]].get("recovery_attempts", 0) < 2
+                and task["units"][task["unit_index"]].get("recovery_attempts", 0) < 3
                 and task["worktree"]
                 and Path(task["worktree"]).is_dir()
                 and task["conversation_id"]
             ):
                 conversation = self.conversation(task["conversation_id"])
-                last_answer = self.store.one("SELECT type FROM events WHERE conversation_id=? AND type IN ('conversation.answered','conversation.summarised','conversation.blocked','conversation.waiting_for_quota','summary.blocked') ORDER BY id DESC LIMIT 1", (conversation["id"],))
-                if conversation["session_id"] and conversation["provider"] != "external" and last_answer and last_answer["type"] in {"conversation.answered", "conversation.summarised"}:
+                if conversation["session_id"] and conversation["provider"] != "external":
                     unit = task["units"][task["unit_index"]]
                     unit["recovery_attempts"] = unit.get("recovery_attempts", 0) + 1
                     self._save_unit(task_id, task["unit_index"], unit)

@@ -7,6 +7,7 @@ Each protocol is deliberately parsed separately. In particular, Antigravity's
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import os
@@ -453,7 +454,7 @@ class _Receipt:
             if self.spec.provider == "codex" and re.search(r"workspace.{0,80}(?:out of credits|credits depleted)", reason, re.I):
                 error.quota_scope = "provider"
             elif self.spec.provider in {"claude", "agy"} and cls is ProviderBlocked and re.search(
-                r"usage limit|quota (?:exceeded|exhausted)|rate.?limit|out of credits|credits depleted|5-?hour|weekly limit|account limit",
+                r"usage limit|quota (?:exceeded|exhausted)|out of credits|credits depleted|5-?hour|weekly limit|account limit",
                 reason,
                 re.I,
             ) and not re.search(r"model[- ]specific|this model only", reason, re.I):
@@ -574,7 +575,10 @@ async def _stop_group(process: asyncio.subprocess.Process) -> None:
             await asyncio.wait_for(process.wait(), _STOP_GRACE)
         except asyncio.TimeoutError:
             process.kill()
-    await process.wait()
+    try:
+        await asyncio.wait_for(process.wait(), _STOP_GRACE)
+    except asyncio.TimeoutError:
+        pass
 
 
 async def _auth_preflight(spec: ProviderSpec, cwd: Path, env: dict[str, str], cancel_event: asyncio.Event | None) -> None:
@@ -628,7 +632,7 @@ async def _codex_subscription_preflight(spec: ProviderSpec, cancel_event: asynci
         try:
             response = check.result()
         except Exception as error:
-            raise ProviderBlocked("Cannot verify Codex subscription quota. No model work was started.", provider="codex") from error
+            raise ProviderBlocked("Cannot verify Codex subscription limits. No model work was started.", provider="codex") from error
         if response.get("ordinaryUsageAllowed") is not True:
             error = ProviderBlocked("Codex ordinary subscription quota is unavailable or exhausted. Credits, reserve allowances and earned resets were not used.", provider="codex")
             account = response.get("rateLimits")
@@ -813,7 +817,9 @@ async def invoke(
                     await process.stdin.drain()
 
             def close_completed_input() -> None:
-                if duplex and receipt.completed and not permissions and not agent_tasks and session_state in {None, "idle"}:
+                if not duplex or receipt.terminal is None or permissions:
+                    return
+                if not receipt.completed or (not agent_tasks and session_state in {None, "idle"}):
                     process.stdin.close()
 
             async def write_prompt() -> None:
@@ -862,7 +868,7 @@ async def invoke(
                     close_completed_input()
 
             async def read_stdout() -> None:
-                nonlocal session_state, last_activity
+                nonlocal session_state, last_activity, terminal_at
                 total = 0
                 try:
                     while True:
@@ -920,10 +926,14 @@ async def invoke(
                                 if subtype == "session_state_changed":
                                     session_state = event.get("state")
                                 elif subtype == "task_started" and event.get("task_type") in {"local_agent", "local_workflow"}:
-                                    agent_tasks.add(event.get("task_id"))
+                                    task_key = event.get("task_id")
+                                    if isinstance(task_key, str) and task_key:
+                                        agent_tasks.add(task_key)
                                 elif subtype == "task_notification" or (subtype == "task_updated" and event.get("patch", {}).get("status") in {"completed", "failed", "stopped", "killed"}):
                                     agent_tasks.discard(event.get("task_id"))
                         receipt.add(event)
+                        if receipt.terminal is not None and terminal_at is None:
+                            terminal_at = asyncio.get_running_loop().time()
                         await _callback(on_event, event)
                         close_completed_input()
                 finally:
@@ -933,32 +943,28 @@ async def invoke(
                         job.cancel()
 
             async def read_stderr() -> None:
-                nonlocal last_activity
-                previous = ""
                 while chunk := await process.stderr.read(8192):
-                    last_activity = asyncio.get_running_loop().time()
                     stderr_tail.extend(chunk)
                     if len(stderr_tail) > 8192:
                         del stderr_tail[:-8192]
-                    text = previous + chunk.decode(errors="replace")
-                    for line in text.splitlines():
-                        if _DENIED.search(line):
-                            receipt.denied.append(line[:512])
-                    previous = text[-512:]
 
             last_activity = asyncio.get_running_loop().time()
+            terminal_at: float | None = None
+            post_terminal_grace = 15.0
             child_tasks = [asyncio.create_task(write_prompt()), asyncio.create_task(read_stdout()), asyncio.create_task(read_stderr()), asyncio.create_task(process.wait())]
             running = asyncio.gather(*child_tasks)
             cancelled = asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
             changed = asyncio.create_task(permission_changed.wait()) if duplex else None
             remaining = float(spec.timeout_seconds) if spec.timeout_seconds is not None else None
+            forced_post_terminal = False
             try:
                 while True:
                     waiting_for_owner = bool(permissions)
                     started = asyncio.get_running_loop().time()
                     wall_wait = None if waiting_for_owner or remaining is None else max(0.0, remaining)
                     idle_wait = None if waiting_for_owner or spec.idle_timeout_seconds is None else max(0.0, spec.idle_timeout_seconds - (started - last_activity))
-                    waits = [w for w in (wall_wait, idle_wait) if w is not None]
+                    done_wait = None if waiting_for_owner or terminal_at is None else max(0.0, post_terminal_grace - (started - terminal_at))
+                    waits = [w for w in (wall_wait, idle_wait, done_wait) if w is not None]
                     wait_timeout = min(waits) if waits else None
                     done, _ = await asyncio.wait([running, protocol_failure, *([cancelled] if cancelled else []), *([changed] if changed else [])], timeout=wait_timeout, return_when=asyncio.FIRST_COMPLETED)
                     now_t = asyncio.get_running_loop().time()
@@ -976,6 +982,12 @@ async def invoke(
                         last_activity = now_t
                         changed = asyncio.create_task(permission_changed.wait())
                         continue
+                    if terminal_at is not None and not waiting_for_owner and now_t - terminal_at >= post_terminal_grace:
+                        if duplex:
+                            with contextlib.suppress(Exception):
+                                process.stdin.close()
+                        forced_post_terminal = True
+                        break
                     if remaining is not None and remaining <= 0:
                         raise ProviderError(f"Provider exceeded its {spec.timeout_seconds}s time limit", provider=spec.provider, session_id=receipt.session_id)
                     if spec.idle_timeout_seconds is not None and now_t - last_activity >= spec.idle_timeout_seconds:
@@ -993,7 +1005,8 @@ async def invoke(
                     initialised.exception()
                 elif not initialised.done():
                     initialised.cancel()
-            return receipt.finish(process.returncode or 0, stderr_tail.decode(errors="replace"), stdout_tail.decode(errors="replace"))
+            exit_code = 0 if (forced_post_terminal and receipt.completed) else (process.returncode if process.returncode is not None else (0 if receipt.completed else 1))
+            return receipt.finish(exit_code, stderr_tail.decode(errors="replace"), stdout_tail.decode(errors="replace"))
     except asyncio.CancelledError:
         if process is not None:
             await asyncio.shield(_stop_group(process))

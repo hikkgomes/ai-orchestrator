@@ -177,8 +177,11 @@ def serve(options: Options, host: str, port: int, public_url: str | None, serve_
     """Run the persistent local HTTP and MCP controller."""
     import uvicorn
     from filelock import FileLock, Timeout
+    import logging
     from .controller import Controller
     from .server import build_app
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     directory = private_directory(serve_data_dir or options.data_dir)
     config_path = (serve_config or options.config_path)
     lock = FileLock(directory / "service.lock")

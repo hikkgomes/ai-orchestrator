@@ -121,10 +121,7 @@ async function refreshNativeSession(revision: number) {
             if (!result.authenticated) throw new Error("The local session could not be refreshed.");
             nativeSessionRevision++;
             return nativeSessionRefreshEnabled;
-        }).catch(() => {
-            nativeSessionRefreshEnabled = false;
-            return false;
-        }).finally(() => { nativeSessionRefresh = null; });
+        }).catch(() => false).finally(() => { nativeSessionRefresh = null; });
     }
     return nativeSessionRefresh;
 }
@@ -144,7 +141,10 @@ async function localFetch(path: string, init: RequestInit = {}, timeout = 20000)
         response = await request();
         expired = await localSessionExpired(path, response, timeout);
     }
-    const body = await response.json();
+    const contentType = response.headers?.get?.("content-type") || "";
+    const body = (!contentType || contentType.includes("json"))
+        ? await response.json().catch(() => ({}))
+        : { error: (await response.text?.().catch(() => "") || "").trim().slice(0, 200) };
     if (!response.ok) {
         if (expired) showUnlock();
         throw new Error(body.error || `Request failed (${response.status}).`);
@@ -670,13 +670,12 @@ function openInspector(task: Value, tab?: typeof inspectorTab) {
 function renderActiveWorkDock() {
     const dock = document.getElementById("active-work-dock");
     if (!dock) return;
-    const chat = conversation?.id === drafts.active ? conversation : null;
-    const activeStates = new Set([...runningStates, "waiting_for_approval", "waiting_for_quota", "blocked", "ready"]);
-    const ownTasks: Value[] = (snapshot.tasks || []).filter((t: Value) => t.conversation_id === drafts.active && activeStates.has(t.status));
-    const projectTasks: Value[] = !ownTasks.length && chat?.project_id
-        ? (snapshot.tasks || []).filter((t: Value) => t.project_id === chat.project_id && activeStates.has(t.status))
-        : [];
-    const task = ownTasks[0] || projectTasks[0];
+    const activeStates = new Set([...runningStates, "waiting_for_approval", "waiting_for_quota", "blocked", "interrupted", "ready"]);
+    const rank = (statusName: string) => runningStates.includes(statusName) ? 0 : statusName === "waiting_for_approval" ? 1 : statusName === "ready" ? 2 : 3;
+    const ownTasks: Value[] = (snapshot.tasks || [])
+        .filter((t: Value) => t.conversation_id === drafts.active && activeStates.has(t.status))
+        .sort((a: Value, b: Value) => rank(a.status) - rank(b.status));
+    const task = ownTasks[0];
     if (!task) {
         dock.hidden = true;
         dock.replaceChildren();
@@ -696,6 +695,9 @@ function renderActiveWorkDock() {
     const glyph = node("span", "", `activity-glyph ${isRunning ? "running" : ""}`);
     glyph.setAttribute("aria-hidden", "true");
     left.append(glyph, status(task.status), node("strong", title.length > 110 ? `${title.slice(0, 109).trimEnd()}…` : title, "dock-title"));
+    if (ownTasks.length > 1) {
+        left.append(node("span", `+${ownTasks.length - 1} parallel`, "dock-pill"));
+    }
     top.append(left);
 
     const actions = node("div", "", "dock-actions");
@@ -711,19 +713,26 @@ function renderActiveWorkDock() {
         const stopBtn = node("button", "Stop", "quiet dock-btn");
         stopBtn.type = "button";
         stopBtn.disabled = taskActions.has(operationKey(task.id));
-        stopBtn.onclick = () => runTaskAction(task.id, "harness_cancel_task");
+        stopBtn.onclick = () => runTaskAction("harness_cancel_task", task.id);
         actions.append(stopBtn);
     } else if (!liveApproval && ["blocked", "interrupted", "cancelled", "waiting_for_quota", "waiting_for_approval"].includes(task.status)) {
         const resumeBtn = node("button", "Resume", "primary dock-btn");
         resumeBtn.type = "button";
         resumeBtn.disabled = taskActions.has(operationKey(task.id));
-        resumeBtn.onclick = () => runTaskAction(task.id, "harness_resume_task");
+        resumeBtn.onclick = () => runTaskAction("harness_resume_task", task.id);
         actions.append(resumeBtn);
+        if (task.status !== "cancelled") {
+            const dismissBtn = node("button", "Dismiss", "quiet dock-btn");
+            dismissBtn.type = "button";
+            dismissBtn.disabled = taskActions.has(operationKey(task.id));
+            dismissBtn.onclick = () => runTaskAction("harness_cancel_task", task.id);
+            actions.append(dismissBtn);
+        }
     } else if (task.status === "ready") {
         const applyBtn = node("button", "Apply changes", "primary dock-btn");
         applyBtn.type = "button";
         applyBtn.disabled = taskActions.has(operationKey(task.id));
-        applyBtn.onclick = () => runTaskAction(task.id, "harness_integrate_task");
+        applyBtn.onclick = () => runTaskAction("harness_integrate_task", task.id);
         actions.append(applyBtn);
     }
     top.append(actions);
@@ -1829,6 +1838,14 @@ window.addEventListener("pageshow", event => {
         refresh().then(poll).catch(showError);
     }
 });
+function syncOnWake() {
+    if (!stopped && !document.hidden) {
+        void refresh().catch(() => {});
+    }
+}
+document.addEventListener("visibilitychange", syncOnWake);
+window.addEventListener("focus", syncOnWake);
+window.addEventListener("online", syncOnWake);
 initialise().catch(problem => {
     if (embedded) {
         $("workspace").hidden = false;

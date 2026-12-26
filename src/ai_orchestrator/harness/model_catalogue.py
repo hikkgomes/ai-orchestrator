@@ -334,8 +334,12 @@ class ModelCatalogue:
                 checked.append(entry["checked_at"])
             current = next((model for model in entry["models"] if model.get("id") == spec["model"]), None)
             if not current or current.get("availability") != "available":
+                preserved_label = current.get("label") if isinstance(current, dict) and current.get("label") else None
                 entry["models"] = [model for model in entry["models"] if model.get("id") != spec["model"]]
-                entry["models"].insert(0, _configured_model(spec["model"], spec["effort"], "Configured by the owner; availability has not been verified in this check."))
+                configured = _configured_model(spec["model"], spec["effort"], "Configured by the owner; availability has not been verified in this check.")
+                if preserved_label:
+                    configured["label"] = preserved_label
+                entry["models"].insert(0, configured)
             elif current.get("effort_mode") == "model_variant" and spec["effort"]:
                 current["efforts"].append({"value": spec["effort"], "label": _EFFORT_LABELS.get(spec["effort"], spec["effort"]) + " (configured)"})
             # Keep explicit owner-approved alternatives usable, labelled as such;
