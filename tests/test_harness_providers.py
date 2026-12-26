@@ -703,3 +703,37 @@ def test_codex_preflight_emits_windows_when_ordinary_usage_disallowed_and_marks_
     assert getattr(exc.value, "quota_scope", None) == "provider"
     assert any(event.get("type") == "subscription.quota" for event in events)
 
+
+def test_idle_timeout_stops_stalled_provider_and_allows_active_stream(tmp_path):
+    stalled_dir = tmp_path / "stalled"
+    stalled_dir.mkdir()
+    stalled = fake_cli(
+        stalled_dir,
+        """
+import json, time
+print(json.dumps({"event": "session", "conversation_id": "stalled-sess-1"}), flush=True)
+time.sleep(10)
+""",
+    )
+    with pytest.raises(ProviderError) as exc:
+        asyncio.run(invoke(ProviderSpec("agy", str(stalled), timeout_seconds=10, idle_timeout_seconds=1), ProviderRequest("task", tmp_path, "reviewer")))
+    assert "stream stalled" in str(exc.value)
+    assert exc.value.session_id == "stalled-sess-1"
+
+    active_dir = tmp_path / "active"
+    active_dir.mkdir()
+    events = result_events("agy", {"status": "complete"})
+    active = fake_cli(
+        active_dir,
+        f"""
+for step in range(4):
+    time.sleep(0.4)
+    print(json.dumps({{"event": "progress", "step": step}}), flush=True)
+for event in {events!r}:
+    print(json.dumps(event), flush=True)
+""",
+    )
+    result = asyncio.run(invoke(ProviderSpec("agy", str(active), timeout_seconds=10, idle_timeout_seconds=1), ProviderRequest("task", tmp_path, "reviewer", schema=SCHEMA)))
+    assert result.data == {"status": "complete"}
+
+

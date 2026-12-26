@@ -12,9 +12,9 @@ from typing import Any
 
 DEFAULTS: dict[str, Any] = {
     "providers": {
-        "agy": {"executable": "agy", "model": "", "effort": "high", "timeout_seconds": None},
-        "codex": {"executable": "codex", "model": "", "effort": "medium", "timeout_seconds": None},
-        "claude": {"executable": "claude", "model": "", "effort": "high", "timeout_seconds": None},
+        "agy": {"executable": "agy", "model": "", "effort": "high", "timeout_seconds": None, "idle_timeout_seconds": 900},
+        "codex": {"executable": "codex", "model": "", "effort": "medium", "timeout_seconds": None, "idle_timeout_seconds": 900},
+        "claude": {"executable": "claude", "model": "", "effort": "high", "timeout_seconds": None, "idle_timeout_seconds": 900},
     },
     "roles": {"coordinator": "agy", "implementer": "claude", "reviewers": ["codex"]},
     # Optional owner-supplied alternatives supplement client discovery. Normal
@@ -101,6 +101,8 @@ def validate(config: dict) -> dict:
             raise ConfigError(f"Provider {provider} needs an executable.")
         if spec.get("timeout_seconds") is not None and (type(spec["timeout_seconds"]) is not int or spec["timeout_seconds"] < 1):
             raise ConfigError(f"Provider {provider} needs a positive timeout_seconds.")
+        if spec.get("idle_timeout_seconds") is not None and (type(spec["idle_timeout_seconds"]) is not int or spec["idle_timeout_seconds"] < 1):
+            raise ConfigError(f"Provider {provider} needs a positive idle_timeout_seconds.")
         for field in ("model", "effort"):
             if not isinstance(spec.get(field), str) or "\0" in spec[field]:
                 raise ConfigError(f"Provider {provider} needs a string {field}.")

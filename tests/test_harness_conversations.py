@@ -671,3 +671,42 @@ def test_resuming_task_from_new_chat_adopts_task_into_active_chat(tmp_path):
     asyncio.run(scenario())
 
 
+def test_busy_project_start_task_retries_coordinator_instead_of_blocking_chat(tmp_path):
+    class BusyFallbackRunner(Runner):
+        def __init__(self):
+            super().__init__()
+            self.coord_turns = 0
+
+        async def __call__(self, spec, request, **kwargs):
+            self.calls.append((spec, request))
+            if request.role == "coordinator" and request.schema:
+                self.coord_turns += 1
+                if self.coord_turns == 1:
+                    data = {"reply": "Starting another run.", "action": "start_task", "goal": "Duplicate", "task_id": "", "units": [{"title": "Dup", "instructions": "Dup", "complexity": "standard", "files": [], "checks": [], "implementer": "claude", "reviewers": [], "routing_reason": "test"}]}
+                    return ProviderResult(spec.provider, spec.model or "gemini-test", "conv-busy-1", json.dumps(data), data, 0)
+                assert "already owns this project" in request.prompt
+                data = {"reply": "The existing task is still active; tell me if you want to cancel it.", "action": "none", "goal": "", "task_id": "", "units": []}
+                return ProviderResult(spec.provider, spec.model or "gemini-test", request.session_id or "conv-busy-1", json.dumps(data), data, 0)
+            return await super().__call__(spec, request, **kwargs)
+
+    async def scenario():
+        runner = BusyFallbackRunner()
+        controller, project = await setup(tmp_path, runner)
+        try:
+            chat = controller.create_conversation(project["id"])
+            task = await controller.start_task(project["id"], "Original work", [{"title": "Unit 1", "reviewers": []}], conversation_id=chat["id"])
+            await controller.wait_idle()
+            controller.store.update_task(task["id"], status="implementing", unit_index=0)
+            await controller.send_message(chat["id"], "Excuse me?", "busy-1")
+            await controller.wait_idle()
+            messages = controller.conversation(chat["id"])["messages"]
+            assert messages[-1]["role"] == "assistant"
+            assert "existing task is still active" in messages[-1]["content"]
+            assert not any("Another task already owns this project" in m["content"] for m in messages)
+            assert runner.coord_turns == 2
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
+
+
+

@@ -30,6 +30,7 @@ class ProviderSpec:
     model: str = ""
     effort: str = ""
     timeout_seconds: int | None = None
+    idle_timeout_seconds: int | None = 900
 
 
 @dataclass(frozen=True)
@@ -223,7 +224,7 @@ def build_command(spec: ProviderSpec, request: ProviderRequest, schema_path: Pat
         raise ProviderError(f"Unsupported provider: {spec.provider}")
     if request.role not in _ROLES:
         raise ProviderError(f"Unsupported provider role: {request.role}")
-    if not spec.executable or (spec.timeout_seconds is not None and spec.timeout_seconds <= 0):
+    if not spec.executable or (spec.timeout_seconds is not None and spec.timeout_seconds <= 0) or (spec.idle_timeout_seconds is not None and spec.idle_timeout_seconds <= 0):
         raise ProviderError("A provider executable and positive timeout are required")
     if request.session_id is not None and (not request.session_id or request.session_id.startswith("-") or "\x00" in request.session_id):
         raise ProviderError("An exact non-empty session ID is required")
@@ -861,7 +862,7 @@ async def invoke(
                     close_completed_input()
 
             async def read_stdout() -> None:
-                nonlocal session_state
+                nonlocal session_state, last_activity
                 total = 0
                 try:
                     while True:
@@ -871,6 +872,7 @@ async def invoke(
                             raise ProviderError("Provider stream line exceeded its 8 MiB capture bound") from exc
                         if not line:
                             break
+                        last_activity = asyncio.get_running_loop().time()
                         total += len(line)
                         if total > _MAX_OUTPUT:
                             raise ProviderError("Provider output exceeded the configured 32 MiB capture bound")
@@ -931,8 +933,10 @@ async def invoke(
                         job.cancel()
 
             async def read_stderr() -> None:
+                nonlocal last_activity
                 previous = ""
                 while chunk := await process.stderr.read(8192):
+                    last_activity = asyncio.get_running_loop().time()
                     stderr_tail.extend(chunk)
                     if len(stderr_tail) > 8192:
                         del stderr_tail[:-8192]
@@ -942,6 +946,7 @@ async def invoke(
                             receipt.denied.append(line[:512])
                     previous = text[-512:]
 
+            last_activity = asyncio.get_running_loop().time()
             child_tasks = [asyncio.create_task(write_prompt()), asyncio.create_task(read_stdout()), asyncio.create_task(read_stderr()), asyncio.create_task(process.wait())]
             running = asyncio.gather(*child_tasks)
             cancelled = asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
@@ -951,9 +956,14 @@ async def invoke(
                 while True:
                     waiting_for_owner = bool(permissions)
                     started = asyncio.get_running_loop().time()
-                    done, _ = await asyncio.wait([running, protocol_failure, *([cancelled] if cancelled else []), *([changed] if changed else [])], timeout=None if waiting_for_owner or remaining is None else max(0, remaining), return_when=asyncio.FIRST_COMPLETED)
+                    wall_wait = None if waiting_for_owner or remaining is None else max(0.0, remaining)
+                    idle_wait = None if waiting_for_owner or spec.idle_timeout_seconds is None else max(0.0, spec.idle_timeout_seconds - (started - last_activity))
+                    waits = [w for w in (wall_wait, idle_wait) if w is not None]
+                    wait_timeout = min(waits) if waits else None
+                    done, _ = await asyncio.wait([running, protocol_failure, *([cancelled] if cancelled else []), *([changed] if changed else [])], timeout=wait_timeout, return_when=asyncio.FIRST_COMPLETED)
+                    now_t = asyncio.get_running_loop().time()
                     if not waiting_for_owner and remaining is not None:
-                        remaining -= asyncio.get_running_loop().time() - started
+                        remaining -= now_t - started
                     if cancelled in done:
                         raise ProviderCancelled("Provider invocation cancelled", provider=spec.provider, session_id=receipt.session_id)
                     if protocol_failure in done:
@@ -963,9 +973,13 @@ async def invoke(
                         break
                     if changed in done:
                         permission_changed.clear()
+                        last_activity = now_t
                         changed = asyncio.create_task(permission_changed.wait())
                         continue
-                    raise ProviderError(f"Provider exceeded its {spec.timeout_seconds}s time limit", provider=spec.provider, session_id=receipt.session_id)
+                    if remaining is not None and remaining <= 0:
+                        raise ProviderError(f"Provider exceeded its {spec.timeout_seconds}s time limit", provider=spec.provider, session_id=receipt.session_id)
+                    if spec.idle_timeout_seconds is not None and now_t - last_activity >= spec.idle_timeout_seconds:
+                        raise ProviderError(f"Provider produced no output for {spec.idle_timeout_seconds}s (stream stalled)", provider=spec.provider, session_id=receipt.session_id)
             finally:
                 for watcher in (cancelled, changed):
                     if watcher is not None:
