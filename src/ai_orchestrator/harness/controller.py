@@ -1386,6 +1386,10 @@ class Controller:
         routing = dict(task.get("routing") or {})
         if routing.pop("exhausted_providers", None) is not None:
             self.store.update_task(task_id, routing=routing)
+        if task["status"] == "blocked" and task.get("error") and "review is blocked" in task["error"].lower():
+            sessions = {k: v for k, v in (task.get("sessions") or {}).items() if not k.startswith("reviewer:")}
+            if sessions != (task.get("sessions") or {}):
+                self.store.update_task(task_id, sessions=sessions)
         handle = self._retry_handles.pop(task_id, None)
         if handle:
             handle.cancel()
@@ -2766,7 +2770,7 @@ class Controller:
                 and isinstance(error, ProviderError)
                 and not isinstance(error, ProviderBlocked)
                 and not _gemini_auth_startup(error)
-                and getattr(error, "provider", "") not in {"", task["config"]["roles"]["coordinator"]}
+                and bool(getattr(error, "provider", ""))
                 and task["unit_index"] < len(task["units"])
                 and task["units"][task["unit_index"]].get("recovery_attempts", 0) < 3
                 and task["worktree"]
