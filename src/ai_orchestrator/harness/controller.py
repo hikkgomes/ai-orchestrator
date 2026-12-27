@@ -2714,16 +2714,46 @@ class Controller:
                                 self._save_session(task_id, key, reviewed.session_id)
                                 review = reviewed.data
                                 missing = sorted(set(expected.files) - set(review["reviewed_files"]))
-                                verdict = "blocked" if review["limitations"] or missing else "changes_requested" if review["findings"] and review["verdict"] == "approved" else review["verdict"]
+                                if missing:
+                                    verdict = "blocked"
+                                elif review["findings"]:
+                                    # Concrete code findings always go straight back to the implementer
+                                    # rather than halting the task on separate environment limitations.
+                                    verdict = "changes_requested"
+                                elif review["limitations"]:
+                                    verdict = "blocked"
+                                else:
+                                    verdict = review["verdict"]
                                 self.store.receipt(task_id, index, "review", verdict, provider=reviewer, fingerprint=expected.fingerprint, details={**review, "model": reviewed.model, "requested_model": reviewer_config["providers"][reviewer]["model"], "requested_effort": reviewer_config["providers"][reviewer]["effort"], "session_id": reviewed.session_id, "session_key": key, "steering_version": steering_version, "missing_files": missing, "dissect": reviewed.review_evidence})
                                 try:
                                     assert_unchanged(root, expected)
                                 except WorkspaceError as error:
                                     self.store.event("evidence.invalidated", task_id=task_id, data={"fingerprint": expected.fingerprint, "reason": str(error)})
                                     raise
+                                if verdict == "blocked" and not missing and review["limitations"] and task["conversation_id"]:
+                                    try:
+                                        self._state(task_id, "discussing")
+                                        decision = await self._consult(
+                                            task, unit,
+                                            f"Reviewer {reviewer} inspected all changed files with no remaining code findings, but noted limitations: " + encode(review["limitations"]),
+                                            cancel,
+                                            purpose="Decide whether these limitations are separate host/environment/acceptance boundaries (choose continue so work proceeds) or genuine missing local code review (choose ask_user/wait or reroute).",
+                                        )
+                                        assert_unchanged(root, expected)
+                                        if decision["action"] == "continue":
+                                            verdict = "approved"
+                                            self.store.receipt(task_id, index, "review", "approved", provider=reviewer, fingerprint=expected.fingerprint, details={**review, "limitations_accepted_by_coordinator": decision["message"], "model": reviewed.model, "session_id": reviewed.session_id, "session_key": key, "steering_version": steering_version, "dissect": reviewed.review_evidence})
+                                        elif decision["action"] not in {"ask_user", "wait"}:
+                                            if decision["action"] == "reroute":
+                                                self._change_route(task, unit, decision)
+                                            verdict = "changes_requested"
+                                            feedbacks.append(decision["message"])
+                                            unit["reply_to"] = {"provider": reviewer, "role": "reviewer"}
+                                    except Exception:
+                                        pass
                                 if verdict == "blocked":
                                     raise ControllerError(f"Required {reviewer} review is blocked: " + "; ".join(review["limitations"] + missing or [_reply(reviewed)]))
-                                if verdict != "approved":
+                                if verdict != "approved" and not feedbacks:
                                     feedbacks.append(_reply(reviewed))
                                     unit["reply_to"] = {"provider": reviewer, "role": "reviewer"}
                         if feedbacks:

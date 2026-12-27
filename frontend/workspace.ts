@@ -64,7 +64,12 @@ function node<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", classNam
 function icon(name: string) { const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg"); svg.classList.add("icon"); svg.setAttribute("aria-hidden", "true"); const use = document.createElementNS("http://www.w3.org/2000/svg", "use"); use.setAttribute("href", `#icon-${name}`); svg.append(use); return svg; }
 function errorText(error: unknown) { return error instanceof Error ? error.message : String(error); }
 function banner(message = "") { $("banner").textContent = message; $("banner").hidden = !message; }
-function showError(error: unknown) { banner(errorText(error)); }
+function showError(error: unknown) {
+    if (error instanceof DOMException && error.name === "AbortError") return;
+    const text = errorText(error);
+    if (/^(?:fetch is aborted|the operation was aborted\.?|signal is aborted)/i.test(text.trim())) return;
+    banner(text);
+}
 function nodeName() { return nodes.find(item => item.id === selectedNode)?.name || nodes.find(item => item.id === selectedNode)?.label || selectedNode; }
 function operationKey(key: string, nodeId = selectedNode) { return `${nodeId}:${key}`; }
 function connection(online: boolean, text = online ? selectedNode === "local" && nodeName() === "This Mac" ? "Connected to your Mac" : `Connected to ${nodeName()}` : "Reconnecting") { $("connection-dot").className = `dot ${online ? "live" : "offline"}`; $("connection-status").textContent = text; }
