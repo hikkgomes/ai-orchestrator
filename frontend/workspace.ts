@@ -521,6 +521,8 @@ function renderConversation() {
         if (detail) banner.append(node("p", String(detail).split("\n")[0].slice(0, 220), "small-note"));
         container.append(banner);
     }
+    const latestUserMessage = [...messages].reverse().find((item: Value) => item.role === "user");
+    const hasPermissionRetry = Boolean(latestUserMessage && messages.some((item: Value) => item.role === "system" && item.pending_action?.kind === "permission" && item.pending_action?.message_id === latestUserMessage.id));
     let lastDay = "";
     for (const item of items) {
         const parsed = parseDate(item.date);
@@ -599,6 +601,25 @@ function renderConversation() {
             }
             article.append(body);
             messageActions.attach(article, label, body, String(message.content || ""), author, !externalChat());
+        }
+        if (role === "user" && chat && latestUserMessage?.id === message.id && ["blocked", "interrupted"].includes(message.status) && !hasPermissionRetry && !externalChat()) {
+            const actions = node("div", "", "inline-actions message-retry-bar");
+            const nodeId = selectedNode, conversationId = chat.id, messageId = message.id;
+            const key = `${nodeId}:retry:${conversationId}:${messageId}`;
+            const retry = node("button", taskActions.has(key) ? "Retrying…" : "Retry", "secondary message-retry-btn");
+            retry.type = "button";
+            retry.disabled = taskActions.has(key);
+            retry.onclick = async () => {
+                if (taskActions.has(key)) return;
+                taskActions.add(key); renderConversation();
+                try {
+                    await callAt(nodeId, "harness_retry_message", { conversation_id: conversationId, message_id: messageId });
+                    if (selectedNode === nodeId) await refresh();
+                } catch (error) { if (selectedNode === nodeId) showError(error); }
+                finally { taskActions.delete(key); if (selectedNode === nodeId) renderConversation(); }
+            };
+            actions.append(retry);
+            article.append(actions);
         }
         const blocker = message.pending_action;
         if (role === "system" && blocker?.kind === "permission") {

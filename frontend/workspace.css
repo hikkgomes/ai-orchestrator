@@ -576,6 +576,13 @@ p {
   opacity: 0.75;
 }
 .code-copy-btn:hover { opacity: 1; color: var(--ink); }
+.message-retry-bar {
+  margin-top: 8px;
+}
+.message-retry-btn {
+  padding: 5px 12px;
+  font-size: 12px;
+}
 @media (max-width: 960px) {
   .task-inspector {
     position: fixed;

@@ -1755,3 +1755,30 @@ test('active work dock stays visible above composer and opens the tabbed task in
         assert.match(f.document.querySelector('#inspector-title').textContent, /Stabilise core crate/);
     } finally { f.close(); }
 });
+
+test('blocked latest user message shows a Retry button that calls harness_retry_message', async () => {
+    let retried = null;
+    const state = {
+        projects: [{ id: 'p1', name: 'Trading Bot', path: '/repo/trading' }],
+        conversations: [{
+            id: 'c1', project_id: 'p1', title: 'Retry chat', provider: 'agy', status: 'blocked', updated_at: '2026-12-27T14:43:00Z',
+            messages: [
+                { id: 10, role: 'user', content: 'I do not know why it stopped', status: 'blocked', created_at: '2026-12-27T14:43:00Z' },
+                { id: 11, role: 'system', content: 'Gemini could not access its saved login.', status: 'blocked', created_at: '2026-12-27T14:44:00Z' },
+            ],
+        }],
+    };
+    const f = await fixture({
+        state,
+        handler: (name, args) => {
+            if (name === 'harness_retry_message') { retried = args; return { ...args, status: 'queued' }; }
+        },
+    });
+    try {
+        await select(f, 'Retry chat');
+        await until(() => f.document.querySelector('.message-retry-btn'));
+        f.document.querySelector('.message-retry-btn').click();
+        await until(() => retried);
+        assert.deepEqual(retried, { conversation_id: 'c1', message_id: 10 });
+    } finally { f.close(); }
+});
