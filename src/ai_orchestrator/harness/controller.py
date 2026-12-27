@@ -2074,23 +2074,43 @@ class Controller:
                         self.store.execute("UPDATE conversations SET session_id=? WHERE id=?", (result.session_id, conversation_id))
                     data = {"reply": _reply(result)}
                 elif action in {"steer_task", "cancel_task", "resume_task"}:
-                    chosen = self._task(data["task_id"])
-                    if not project or chosen["project_id"] != project["id"]:
-                        raise ControllerError("The coordinator selected a task belonging to a different project.")
-                    if action in {"steer_task", "resume_task"} and chosen["conversation_id"] != conversation_id:
-                        self.store.update_task(chosen["id"], conversation_id=conversation_id)
-                        chosen = self._task(chosen["id"])
-                    answering_input = chosen["status"] == "blocked" and (chosen.get("pending_action") or {}).get("kind") == "input"
-                    if action == "steer_task":
-                        action_result = await self.steer_task(chosen["id"], message["content"], f"message:{message_id}", _attachments=message.get("attachments"))
-                        if answering_input or chosen["status"] in {"blocked", "interrupted", "waiting_for_quota"}:
+                    try:
+                        chosen = self._task(data["task_id"])
+                        if not project or chosen["project_id"] != project["id"]:
+                            raise ControllerError("The coordinator selected a task belonging to a different project.")
+                        if action in {"steer_task", "resume_task"} and chosen["conversation_id"] != conversation_id:
+                            self.store.update_task(chosen["id"], conversation_id=conversation_id)
+                            chosen = self._task(chosen["id"])
+                        answering_input = chosen["status"] == "blocked" and (chosen.get("pending_action") or {}).get("kind") == "input"
+                        if action == "steer_task":
+                            action_result = await self.steer_task(chosen["id"], message["content"], f"message:{message_id}", _attachments=message.get("attachments"))
+                            if answering_input or chosen["status"] in {"blocked", "interrupted", "waiting_for_quota"}:
+                                action_result = await self.resume_task(chosen["id"])
+                        elif action == "cancel_task":
+                            action_result = await self.cancel_task(chosen["id"])
+                        else:
+                            if answering_input or message.get("attachments"):
+                                await self.steer_task(chosen["id"], message["content"], f"message:{message_id}", _attachments=message.get("attachments"))
                             action_result = await self.resume_task(chosen["id"])
-                    elif action == "cancel_task":
-                        action_result = await self.cancel_task(chosen["id"])
-                    else:
-                        if answering_input or message.get("attachments"):
-                            await self.steer_task(chosen["id"], message["content"], f"message:{message_id}", _attachments=message.get("attachments"))
-                        action_result = await self.resume_task(chosen["id"])
+                    except ControllerError as action_error:
+                        if action not in {"steer_task", "resume_task"} or not project:
+                            raise
+                        follow = await self._invoke(
+                            conversation["provider"], config,
+                            ProviderRequest(
+                                prompt=f"Your chosen action ({action}) could not run: {action_error}\nChoose a valid action now (for example action=start_task for a new follow-up increment, or action=none with an explanation).",
+                                cwd=root, role="coordinator", session_id=result.session_id, schema=COORDINATOR_SCHEMA,
+                            ),
+                            cancel, conversation_id=conversation_id,
+                        )
+                        if follow.session_id:
+                            self.store.execute("UPDATE conversations SET session_id=? WHERE id=?", (follow.session_id, conversation_id))
+                        data = follow.data
+                        action = data["action"]
+                        if action == "start_task":
+                            action_result = await self.start_task(project["id"], data["goal"], data["units"], conversation_id, f"message:{message_id}", _routing_snapshot=knowledge, _config_snapshot=config, _source_message_id=message_id, _delivery=data.get("delivery", "apply"))
+                        elif action in {"steer_task", "resume_task", "cancel_task"}:
+                            raise
                 self._message(conversation_id, "assistant", data["reply"])
                 self.store.execute("UPDATE messages SET status='completed',pending_action_json=NULL WHERE id=?", (message_id,))
                 self.store.event("conversation.answered", conversation_id=conversation_id, data={"message_id": message_id, "provider": result.provider, "model": result.model, "session_id": result.session_id, "task_id": action_result["id"] if action_result else None})
@@ -2111,7 +2131,7 @@ class Controller:
                 self.store.execute("UPDATE messages SET status=? WHERE id=?", (status, message_id))
                 notice = "The conversation was interrupted. Send a message to continue the saved session."
                 if status == "blocked":
-                    if isinstance(error, (ConfigError, DissectError)):
+                    if isinstance(error, (ConfigError, DissectError, ControllerError)):
                         # These are controller-authored directions, including the exact
                         # proposed command the owner must authorise, not worker output.
                         notice = str(error)
