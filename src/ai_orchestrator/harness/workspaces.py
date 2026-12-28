@@ -198,6 +198,9 @@ def assert_unchanged(root: Path, expected: Candidate):
 
 def commit(root: Path, expected: Candidate, title: str) -> str:
     assert_unchanged(root, expected)
+    # Reset the real index to HEAD first so stale staged entries from an
+    # unwound worker commit cannot leak into write-tree or ensure_clean.
+    git(root, "read-tree", "HEAD")
     if not expected.files:
         return expected.head
     git(root, "add", "--", *expected.files)

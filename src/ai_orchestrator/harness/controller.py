@@ -170,8 +170,9 @@ def _publish_requested(text: str) -> bool:
 
 def _within_root(candidate_path: str, root: Path, extra: tuple[Path, ...] = ()) -> bool:
     try:
-        resolved = Path(candidate_path).expanduser().resolve()
+        raw = Path(candidate_path).expanduser()
         base = root.resolve()
+        resolved = raw.resolve() if raw.is_absolute() else (base / raw).resolve()
     except OSError:
         return False
     if resolved == base or base in resolved.parents:
@@ -190,17 +191,27 @@ def _within_root(candidate_path: str, root: Path, extra: tuple[Path, ...] = ()) 
     return False
 
 
+_INTERNAL_NON_MUTATING_TOOLS = {"TodoWrite", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "TaskOutput"}
+
+
 def _auto_approve_tool(
     role: str,
     request: dict,
     worktree: Path | None,
     *,
     allow_publish: bool,
+    allow_subagents: bool = False,
     review_evidence_paths: tuple[Path, ...] = (),
 ) -> dict | None:
     """Auto-allow routine in-worktree work so users are not interrupted for babysitting."""
     tool = str(request.get("tool_name") or "")
     tool_input = request.get("input") if isinstance(request.get("input"), dict) else {}
+    if tool in _INTERNAL_NON_MUTATING_TOOLS:
+        return {"behavior": "allow", "updatedInput": copy.deepcopy(tool_input)}
+    if tool == "Agent":
+        if allow_subagents and role == "implementer":
+            return {"behavior": "allow", "updatedInput": copy.deepcopy(tool_input)}
+        return None
     if tool in _READ_ONLY_TOOLS:
         path = tool_input.get("file_path") or tool_input.get("path")
         if not path or (worktree is not None and _within_root(str(path), worktree, review_evidence_paths)):
@@ -1485,7 +1496,7 @@ class Controller:
                                "source_head": git(source, "rev-parse", "HEAD").decode().strip()})
             self._state(task_id, "integrated")
             return self.task(task_id)
-        except (ControllerError, WorkspaceError, ProviderError) as error:
+        except (ControllerError, WorkspaceError, ProviderError, DissectError) as error:
             self.store.update_task(task_id, pending_action=None)
             self._state(task_id, "ready", str(error))
             raise
@@ -1639,6 +1650,7 @@ class Controller:
         conversation_id: str | None,
         worktree: Path | None = None,
         review_evidence_paths: tuple[Path, ...] = (),
+        allow_subagents: bool = False,
     ) -> dict:
         allow_publish = False
         if task_id:
@@ -1648,7 +1660,7 @@ class Controller:
             )
             allow_publish = _publish_requested(self._review_intent(task)) and not confirm_publish
             worktree = worktree or (Path(task["worktree"]) if task.get("worktree") else None)
-        auto = _auto_approve_tool(role, request, worktree, allow_publish=allow_publish, review_evidence_paths=review_evidence_paths)
+        auto = _auto_approve_tool(role, request, worktree, allow_publish=allow_publish, review_evidence_paths=review_evidence_paths, allow_subagents=allow_subagents)
         if auto is not None:
             kind = "approval.auto_allowed" if auto["behavior"] == "allow" else "approval.auto_denied"
             self.store.event(kind, task_id=task_id, conversation_id=conversation_id, data={"provider": provider, "role": role, "tool_name": request.get("tool_name")})
@@ -1780,7 +1792,7 @@ class Controller:
                     self._active_calls[call_id]["last_visible_update"] = {"at": now(), "text": update}
 
                 session_id = event.get("session_id") or event.get("thread_id") or event.get("conversation_id")
-                for field in ("result", "update"):
+                for field in ("result", "step_update", "init", "update"):
                     nested = event.get(field)
                     if isinstance(nested, dict):
                         session_id = session_id or nested.get("conversation_id")
@@ -1815,6 +1827,7 @@ class Controller:
                         conversation_id=conversation_id,
                         worktree=request.cwd if task_id else None,
                         review_evidence_paths=request.review_evidence_paths,
+                        allow_subagents=request.allow_subagents,
                     )
                 callbacks["on_permission"] = approve
             try:
@@ -2008,7 +2021,10 @@ class Controller:
                             raise
                     for extra_index, extra in enumerate(data.get("additional_tasks") or [], start=1):
                         if isinstance(extra, dict) and extra.get("goal"):
-                            await self.start_task(project["id"], extra["goal"], extra.get("units") or [], conversation_id, f"message:{message_id}:extra:{extra_index}", _routing_snapshot=knowledge, _config_snapshot=config, _source_message_id=message_id, _delivery=extra.get("delivery", data.get("delivery", "apply")))
+                            try:
+                                await self.start_task(project["id"], extra["goal"], extra.get("units") or [], conversation_id, f"message:{message_id}:extra:{extra_index}", _routing_snapshot=knowledge, _config_snapshot=config, _source_message_id=message_id, _delivery=extra.get("delivery", data.get("delivery", "apply")))
+                            except (ControllerError, ConfigError, BusyProject) as extra_error:
+                                self.store.event("task.extra_failed", conversation_id=conversation_id, data={"index": extra_index, "goal": str(extra.get("goal", ""))[:200], "error": str(extra_error)})
                 if action == "consult":
                     consult = data.get("consult")
                     if not isinstance(consult, dict) or not consult.get("provider") or not str(consult.get("question", "")).strip():
@@ -2116,12 +2132,14 @@ class Controller:
                 self.store.event("conversation.answered", conversation_id=conversation_id, data={"message_id": message_id, "provider": result.provider, "model": result.model, "session_id": result.session_id, "task_id": action_result["id"] if action_result else None})
             except BaseException as error:
                 session_id = getattr(error, "session_id", None)
-                if session_id:
+                error_provider = getattr(error, "provider", None)
+                error_role = getattr(error, "role", None)
+                if session_id and (not error_provider or error_provider == conversation["provider"]) and (not error_role or error_role == "coordinator"):
                     self.store.execute("UPDATE conversations SET session_id=? WHERE id=?", (session_id, conversation_id))
                 status = "interrupted" if cancel.is_set() or isinstance(error, asyncio.CancelledError) else "blocked"
                 if status == "blocked" and isinstance(error, ProviderError) and not getattr(error, "billing_required", False) and re.search(r"quota|usage limit|rate.?limit|insufficient credits|out of credits|credits depleted", str(error), re.I) and not self._closing:
                     retry_at, retry_kind = self._quota_retry_time(error, config["policy"])
-                    pending = {"kind": "quota", "provider": conversation["provider"], "role": "coordinator", "reason": str(error), "retry_at": retry_at, "retry_kind": retry_kind, "message_id": message_id}
+                    pending = {"kind": "quota", "provider": error_provider or conversation["provider"], "role": error_role or "coordinator", "reason": str(error), "retry_at": retry_at, "retry_kind": retry_kind, "message_id": message_id}
                     self.store.execute("UPDATE messages SET status='waiting_for_quota',pending_action_json=? WHERE id=?", (encode(pending), message_id))
                     if not message.get("pending_action"):
                         self._message(conversation_id, "system", "The coordinator has reached its usage limit. This request is saved and will resume automatically with the same model and conversation.", "waiting_for_quota")
@@ -2269,7 +2287,12 @@ class Controller:
     async def _plan(self, task: dict, unit: dict, cancel: asyncio.Event) -> None:
         from .providers import ProviderRequest
         message = unit.get("plan_feedback") or unit["instructions"]
+        rounds = 0
+        seen_pairs: set[str] = set()
         while unit.get("planner") and not unit.get("plan"):
+            rounds += 1
+            if rounds > 6:
+                raise ControllerError("Planning did not converge after 6 rounds. Clarify the requirements or steer the task to continue.")
             provider = unit["planner"]
             self._state(task["id"], "planning")
             config = self._worker_config(task["config"], unit, provider, "planner")
@@ -2319,6 +2342,10 @@ class Controller:
                     self.store.event("planning.split", task_id=task["id"], conversation_id=task["conversation_id"], data={"unit_index": index, "count": len(split)})
                     return
             else:
+                pair = hashlib.sha256(encode([provider, _reply(result), decision["message"]]).encode()).hexdigest()
+                if pair in seen_pairs:
+                    raise ControllerError("Planning repeated the same exchange without progress. Steer the task with clarification to continue.")
+                seen_pairs.add(pair)
                 message = decision["message"]
                 unit["plan_feedback"] = message
             self._save_unit(task["id"], task["unit_index"], unit)
@@ -2328,8 +2355,11 @@ class Controller:
         target = unit.get("reply_to")
         provider = target["provider"] if target else None
         role = target["role"] if target else "planner"
-        if not provider or provider == unit["implementer"]:
+        rounds = unit.get("discussion_rounds", 0)
+        if not provider or provider == unit["implementer"] or rounds >= 2:
+            unit["discussion_rounds"] = 0
             return await self._decision(task, unit, message, cancel, purpose="Resolve this implementation question or disagreement.")
+        unit["discussion_rounds"] = rounds + 1
         self._state(task["id"], "discussing")
         key = self._worker_session_key(task["config"], unit, role, provider)
         config = self._worker_config(task["config"], unit, provider, role)
@@ -2337,6 +2367,7 @@ class Controller:
         result = await self._invoke(provider, config, ProviderRequest(prompt=message + "\n\nRespond to this.", cwd=Path(task["worktree"]), role=role, session_id=self._task(task["id"])["sessions"].get(key), schema=schema), cancel, task_id=task["id"], conversation_id=task["conversation_id"], session_key=key, skip_dissect=(role == "reviewer"))
         self._save_session(task["id"], key, result.session_id)
         if result.data.get("status", result.data.get("verdict")) == "blocked":
+            unit["discussion_rounds"] = 0
             return await self._decision(task, unit, _reply(result), cancel, purpose="Resolve this discussion blocker.")
         return _reply(result)
 
@@ -2426,7 +2457,7 @@ class Controller:
                     target_profiles = [[name, self._worker_profile(task["config"], candidate_unit, name, role)["model"],
                                         self._worker_profile(task["config"], candidate_unit, name, role)["effort"]] for name in targets]
                     changed = failed not in target_profiles
-                    available = all(key not in failures and any(option["id"] == key[1] and option.get("availability") == "available" for option in model_options(task["config"], key[0])) for key in target_profiles)
+                    available = all(key not in failures and any(option["id"] == key[1] and option.get("availability") in {"available", "configured"} for option in model_options(task["config"], key[0])) for key in target_profiles)
                     # A workspace-wide Codex exhaustion applies to its other
                     # models as well. A different model on that account is not
                     # an available replacement until included usage resets.
@@ -2541,6 +2572,9 @@ class Controller:
                         self._check_history(task, project, unit)
                         steering_version = self.store.one("SELECT COALESCE(MAX(id),0) AS value FROM steering WHERE task_id=?", (task_id,))["value"]
                         attempt = unit.get("attempts", 0)
+                        max_attempts = unit.get("attempt_limit") or max(12, (config["policy"]["max_repairs"] + 1) * 6)
+                        if not unit.get("pending_candidate") and attempt >= max_attempts:
+                            raise ControllerError(f"Increment reached {attempt} attempts without passing checks and review. Inspect Details or steer the task to continue.")
                         if unit.get("pending_candidate"):
                             saved = unit["pending_candidate"]
                             expected = Candidate(saved["fingerprint"], saved["head"], tuple(saved["files"]))
@@ -2608,7 +2642,7 @@ class Controller:
                                                    provider=provider, fingerprint=expected.fingerprint,
                                                    details={"requested_checks": unit["worker_checks"], "reply": _reply(result),
                                                             "independently_executed": False})
-                            unit.update(pending_candidate={"fingerprint": expected.fingerprint, "head": expected.head, "files": expected.files}, implementation_result=implementation_result, feedback="")
+                            unit.update(pending_candidate={"fingerprint": expected.fingerprint, "head": expected.head, "files": expected.files}, implementation_result=implementation_result, feedback="", discussion_rounds=0)
                             self._save_unit(task_id, index, unit)
                         # A file prediction is not permission to expand scope.
                         # Necessary dependency edits may be accepted by Neon,
@@ -2731,6 +2765,8 @@ class Controller:
                                     self.store.event("evidence.invalidated", task_id=task_id, data={"fingerprint": expected.fingerprint, "reason": str(error)})
                                     raise
                                 if verdict == "blocked" and not missing and review["limitations"] and task["conversation_id"]:
+                                    rerouted_reviewer_only = False
+                                    decision = None
                                     try:
                                         self._state(task_id, "discussing")
                                         decision = await self._consult(
@@ -2740,22 +2776,37 @@ class Controller:
                                             purpose="Decide whether these limitations are separate host/environment/acceptance boundaries (choose continue so work proceeds) or genuine missing local code review (choose ask_user/wait or reroute).",
                                         )
                                         assert_unchanged(root, expected)
+                                    except (WorkspaceError, asyncio.CancelledError):
+                                        raise
+                                    except Exception:
+                                        decision = None
+                                    if decision:
                                         if decision["action"] == "continue":
                                             verdict = "approved"
                                             self.store.receipt(task_id, index, "review", "approved", provider=reviewer, fingerprint=expected.fingerprint, details={**review, "limitations_accepted_by_coordinator": decision["message"], "model": reviewed.model, "session_id": reviewed.session_id, "session_key": key, "steering_version": steering_version, "dissect": reviewed.review_evidence})
-                                        elif decision["action"] not in {"ask_user", "wait"}:
+                                        elif decision["action"] in {"ask_user", "wait"}:
+                                            self.store.update_task(task_id, pending_action={"kind": "input" if decision["action"] == "ask_user" else "wait", "provider": task["config"]["roles"]["coordinator"], "reason": decision["message"], "retry_at": None})
+                                            raise ControllerError(decision["message"])
+                                        else:
                                             if decision["action"] == "reroute":
+                                                old_impl = unit.get("implementer")
                                                 self._change_route(task, unit, decision)
+                                                rerouted_reviewer_only = not decision.get("implementer") or unit.get("implementer") == old_impl
+                                            if rerouted_reviewer_only:
+                                                verdict = "approved"
+                                                break
                                             verdict = "changes_requested"
                                             feedbacks.append(decision["message"])
                                             unit["reply_to"] = {"provider": reviewer, "role": "reviewer"}
-                                    except Exception:
-                                        pass
                                 if verdict == "blocked":
                                     raise ControllerError(f"Required {reviewer} review is blocked: " + "; ".join(review["limitations"] + missing or [_reply(reviewed)]))
                                 if verdict != "approved" and not feedbacks:
                                     feedbacks.append(_reply(reviewed))
                                     unit["reply_to"] = {"provider": reviewer, "role": "reviewer"}
+                            else:
+                                rerouted_reviewer_only = False
+                            if rerouted_reviewer_only:
+                                continue
                         if feedbacks:
                             feedback = "\n\n".join(feedbacks)
                             # Timestamps, progress bars and compiler timings change on every retry.
@@ -2833,20 +2884,24 @@ class Controller:
                     unit["recovery_attempts"] = unit.get("recovery_attempts", 0) + 1
                     self._save_unit(task_id, task["unit_index"], unit)
                     try:
+                        failed_role = getattr(error, "role", "")
                         recovery_feedback = await self._decision(
-                            task, unit, f"Worker {getattr(error, 'provider', '')} ({getattr(error, 'role', '')}) failed: {detail}",
+                            task, unit, f"Worker {getattr(error, 'provider', '')} ({failed_role}) failed: {detail}",
                             cancel,
                             purpose="A worker hit a non-fatal error. Reason about the cause, adjust instructions, plan or route, and continue if recoverable. Use ask_user/wait only if truly unresolvable.",
                         )
-                        unit["feedback"] = recovery_feedback
-                        unit["pending_candidate"] = None
+                        if failed_role == "implementer":
+                            unit["feedback"] = recovery_feedback
+                            unit["pending_candidate"] = None
+                        elif failed_role == "planner":
+                            unit["plan_feedback"] = recovery_feedback
                         self._save_unit(task_id, task["unit_index"], unit)
                         self.store.update_task(task_id, pending_action=None)
                         self._state(task_id, "queued")
                         return
-                    except Exception:
+                    except Exception as decision_error:
                         task = self._task(task_id)
-                        detail = task.get("error") or detail
+                        detail = str(decision_error) or task.get("error") or detail
             if status == "blocked" and isinstance(error, TaskHistoryError):
                 self.store.update_task(task_id, pending_action={"kind": "history", "reason": detail})
                 self._state(task_id, status, detail)
@@ -3027,7 +3082,12 @@ class Controller:
                     await asyncio.sleep(0.1)
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(process.pid, signal.SIGKILL)
-                stdout, stderr = await asyncio.wait_for(asyncio.gather(stdout_task, stderr_task), timeout=3)
+                try:
+                    stdout, stderr = await asyncio.wait_for(asyncio.gather(stdout_task, stderr_task), timeout=3)
+                except asyncio.TimeoutError:
+                    stdout_task.cancel()
+                    stderr_task.cancel()
+                    stdout, stderr = "", "Validation timed out (a child process kept output open)."
                 timed_out = True
             if cancel.is_set():
                 raise asyncio.CancelledError

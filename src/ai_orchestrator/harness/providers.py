@@ -323,6 +323,7 @@ class _Receipt:
         self.events: list[dict[str, Any]] = []
         self.denied: list[str] = []
         self.errors: list[str] = []
+        self.transient_errors: list[str] = []
         self.text = ""
         self.terminal: dict[str, Any] | None = None
         self.completed = False
@@ -336,8 +337,12 @@ class _Receipt:
             kind = event.get("type")
             if kind == "thread.started":
                 self._session(event.get("thread_id"))
-            elif kind in {"turn.failed", "error"}:
+            elif kind == "turn.failed":
                 self.errors.append(_error_text(event.get("error") or event.get("message") or event))
+            elif kind == "error":
+                # Codex emits transient {"type": "error", "message": "Reconnecting..."}
+                # during stream drops before recovering and emitting turn.completed.
+                self.transient_errors.append(_error_text(event.get("error") or event.get("message") or event))
             elif kind == "turn.completed":
                 self.completed = True
                 self._set_terminal(event)
@@ -430,7 +435,7 @@ class _Receipt:
         if self.denied and (exit_code or self.errors or not self.completed or self.request.schema is None):
             raise ProviderBlocked("Required tool access was denied: " + "; ".join(self.denied)[:1800], **detail)
         if exit_code or self.errors or not self.completed:
-            reason = "; ".join(self.errors) or stderr.strip()[-1800:] or "Provider exited without a successful terminal result"
+            reason = "; ".join(self.errors or self.transient_errors) or stderr.strip()[-1800:] or "Provider exited without a successful terminal result"
             cls = ProviderBlocked if _BLOCKED.search(reason) else ProviderError
             error = cls(reason, **detail)
             if self.spec.provider == "codex" and re.search(r"workspace.{0,80}(?:out of credits|credits depleted)", reason, re.I):
@@ -450,6 +455,11 @@ class _Receipt:
                     self.data = json.loads(self.text)
                 except (ValueError, TypeError) as exc:
                     raise ProviderMetadataError("Codex final message is not valid structured JSON", **detail) from exc
+            elif self.data is None and self.text.strip().startswith("{"):
+                with contextlib.suppress(ValueError, TypeError):
+                    parsed = json.loads(self.text)
+                    if isinstance(parsed, dict):
+                        self.data = parsed
             if not isinstance(self.data, dict):
                 raise ProviderMetadataError("Provider did not return the required structured output object", **detail)
             try:
@@ -916,6 +926,7 @@ async def invoke(
                         receipt.add(event)
                         if receipt.terminal is not None and terminal_at is None:
                             terminal_at = asyncio.get_running_loop().time()
+                            terminal_seen.set()
                         await _callback(on_event, event)
                         close_completed_input()
                 finally:
@@ -932,11 +943,13 @@ async def invoke(
 
             last_activity = asyncio.get_running_loop().time()
             terminal_at: float | None = None
+            terminal_seen = asyncio.Event()
             post_terminal_grace = 15.0
             child_tasks = [asyncio.create_task(write_prompt()), asyncio.create_task(read_stdout()), asyncio.create_task(read_stderr()), asyncio.create_task(process.wait())]
             running = asyncio.gather(*child_tasks)
             cancelled = asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
             changed = asyncio.create_task(permission_changed.wait()) if duplex else None
+            terminal_watcher: asyncio.Task[Any] | None = asyncio.create_task(terminal_seen.wait())
             remaining = float(spec.timeout_seconds) if spec.timeout_seconds is not None else None
             forced_post_terminal = False
             try:
@@ -948,7 +961,8 @@ async def invoke(
                     done_wait = None if waiting_for_owner or terminal_at is None else max(0.0, post_terminal_grace - (started - terminal_at))
                     waits = [w for w in (wall_wait, idle_wait, done_wait) if w is not None]
                     wait_timeout = min(waits) if waits else None
-                    done, _ = await asyncio.wait([running, protocol_failure, *([cancelled] if cancelled else []), *([changed] if changed else [])], timeout=wait_timeout, return_when=asyncio.FIRST_COMPLETED)
+                    wait_set = [running, protocol_failure, *([cancelled] if cancelled else []), *([changed] if changed else []), *([terminal_watcher] if terminal_watcher else [])]
+                    done, _ = await asyncio.wait(wait_set, timeout=wait_timeout, return_when=asyncio.FIRST_COMPLETED)
                     now_t = asyncio.get_running_loop().time()
                     if not waiting_for_owner and remaining is not None:
                         remaining -= now_t - started
@@ -959,6 +973,9 @@ async def invoke(
                     if running in done:
                         await running
                         break
+                    if terminal_watcher in done:
+                        terminal_watcher = None
+                        continue
                     if changed in done:
                         permission_changed.clear()
                         last_activity = now_t
@@ -975,10 +992,10 @@ async def invoke(
                     if spec.idle_timeout_seconds is not None and now_t - last_activity >= spec.idle_timeout_seconds:
                         raise ProviderError(f"Provider produced no output for {spec.idle_timeout_seconds}s (stream stalled)", provider=spec.provider, session_id=receipt.session_id)
             finally:
-                for watcher in (cancelled, changed):
+                for watcher in (cancelled, changed, terminal_watcher):
                     if watcher is not None:
                         watcher.cancel()
-                await asyncio.gather(*[watcher for watcher in (cancelled, changed) if watcher is not None], return_exceptions=True)
+                await asyncio.gather(*[watcher for watcher in (cancelled, changed, terminal_watcher) if watcher is not None], return_exceptions=True)
                 if not running.done():
                     await _stop_group(process)
                     running.cancel()

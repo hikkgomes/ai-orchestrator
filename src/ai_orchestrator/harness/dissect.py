@@ -272,10 +272,13 @@ class Dissect:
             )
             wait = asyncio.create_task(process.communicate())
             cancelled = asyncio.create_task(cancel.wait())
+            outer_limit = float((timeout or 300) + 60)
             try:
-                done, _ = await asyncio.wait([wait, cancelled], return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait([wait, cancelled], timeout=outer_limit, return_when=asyncio.FIRST_COMPLETED)
                 if cancelled in done:
                     raise asyncio.CancelledError
+                if not done:
+                    raise DissectTimeout(f"Dissect context construction exceeded {int(outer_limit)} seconds (outer guard).", outer_limit, timeout is not None)
                 _, stderr = wait.result()
                 if process.returncode or not output.is_file():
                     detail = stderr.decode(errors="replace").strip().splitlines()
@@ -293,7 +296,7 @@ class Dissect:
             finally:
                 cancelled.cancel()
                 if process.returncode is None:
-                    with contextlib.suppress(ProcessLookupError):
-                        process.terminate()
-                    await process.wait()
+                    from .providers import _stop_group
+                    with contextlib.suppress(Exception):
+                        await asyncio.shield(_stop_group(process))
                 await asyncio.gather(wait, cancelled, return_exceptions=True)
