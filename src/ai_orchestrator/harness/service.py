@@ -8,6 +8,7 @@ import plistlib
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -107,6 +108,7 @@ def launch_agent(data_dir: Path, *, config_path: Path | None = None, host: str =
         "RunAtLoad": True,
         "KeepAlive": True,
         "ThrottleInterval": 10,
+        "ExitTimeOut": 30,
         "ProcessType": "Background",
         "AbandonProcessGroup": False,
         "StandardOutPath": str(logs / "daemon.stdout.log"),
@@ -124,6 +126,15 @@ def _launchctl(*arguments: str, check: bool = True) -> subprocess.CompletedProce
         message = result.stderr.strip() or result.stdout.strip() or f"launchctl exited {result.returncode}"
         raise ServiceError(message[-2000:])
     return result
+
+
+def _bootout_and_wait(target: str) -> None:
+    _launchctl("bootout", target)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if _launchctl("print", target, check=False).returncode != 0:
+            return
+        time.sleep(0.1)
 
 
 def install_service(data_dir: Path, *, config_path: Path | None = None, host: str = "127.0.0.1", port: int = DEFAULT_PORT, public_url: str | None = None) -> Path:
@@ -152,7 +163,7 @@ def install_service(data_dir: Path, *, config_path: Path | None = None, host: st
     if previous == settings and loaded:
         return path
     if loaded:
-        _launchctl("bootout", target)
+        _bootout_and_wait(target)
     atomic_private_write(path, plistlib.dumps(settings, fmt=plistlib.FMT_XML))
     _launchctl("bootstrap", domain, str(path))
     return path
@@ -334,7 +345,7 @@ def install_reverse_tunnel(data_dir: Path, ssh_host: str, *, remote_port: int, l
     if previous == settings and loaded:
         return path
     if loaded:
-        _launchctl("bootout", target)
+        _bootout_and_wait(target)
     atomic_private_write(path, plistlib.dumps(settings, fmt=plistlib.FMT_XML))
     _launchctl("bootstrap", f"gui/{os.getuid()}", str(path))
     return path

@@ -74,14 +74,19 @@ def _session_cookie(token: str) -> str:
     return f"{payload}.{signature}"
 
 
-def _valid_session(cookie: str, token: str) -> bool:
+def _session_expiry(cookie: str, token: str) -> int | None:
     try:
         expires, nonce, signature = cookie.split(".")
         payload = f"{expires}.{nonce}"
         expected = hmac.new(token.encode(), payload.encode(), hashlib.sha256).hexdigest()
-        return int(expires) > time.time() and hmac.compare_digest(signature, expected)
+        expiry = int(expires)
+        return expiry if expiry > time.time() and hmac.compare_digest(signature, expected) else None
     except (ValueError, TypeError):
-        return False
+        return None
+
+
+def _valid_session(cookie: str, token: str) -> bool:
+    return _session_expiry(cookie, token) is not None
 
 
 def _hostname(value: str) -> str | None:
@@ -130,7 +135,11 @@ class HarnessAccess:
             await JSONResponse({"error": "Host is not allowed."}, 421)(scope, receive, send)
             return
         path = request.url.path
-        upload = path == "/api/attachments" or (path.startswith("/api/nodes/") and path.endswith("/attachments"))
+        upload = (
+            path == "/api/attachments"
+            or path == "/api/tools/harness_upload_attachment"
+            or (path.startswith("/api/nodes/") and path.endswith("/attachments"))
+        )
         body_limit = MAX_UPLOAD_BODY if upload else MAX_BODY
         try:
             length = int(request.headers.get("content-length", "0"))
@@ -211,9 +220,8 @@ class HarnessAccess:
             authorised = await self.token_verifier(bearer)
 
         # A browser session cannot be reused as MCP authentication.
-        browser_session = hostname in LOCAL_HOSTS and path.startswith("/api/") and _valid_session(
-            request.cookies.get(SESSION_COOKIE, ""), self.token
-        )
+        session_expiry = _session_expiry(request.cookies.get(SESSION_COOKIE, ""), self.token) if hostname in LOCAL_HOSTS and path.startswith("/api/") else None
+        browser_session = session_expiry is not None
         device = self.devices.authenticate(request.cookies.get(DEVICE_COOKIE, "")) if self.devices and path.startswith("/api/") else None
         if not authorised and not browser_session and not device:
             await JSONResponse(
@@ -257,7 +265,27 @@ class HarnessAccess:
             await JSONResponse({"error": "Relay peers cannot chain host connections."}, 403)(scope, receive, send)
             return
         scope["state"]["harness_peer"] = peer
-        await self.app(scope, receive, send)
+        should_refresh_session = (
+            browser_session
+            and session_expiry is not None
+            and path != "/api/session"
+            and session_expiry - time.time() < SESSION_LIFETIME / 2
+        )
+        if not should_refresh_session:
+            await self.app(scope, receive, send)
+            return
+        refreshed = _session_cookie(self.token)
+        secure_attr = "; Secure" if scope.get("scheme") == "https" else ""
+        cookie_header = f"{SESSION_COOKIE}={refreshed}; Max-Age={SESSION_LIFETIME}; Path=/api; HttpOnly; SameSite=strict{secure_attr}".encode()
+
+        async def send_with_refresh(message):
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                headers.append((b"set-cookie", cookie_header))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_refresh)
 
 
 def build_app(
@@ -276,6 +304,7 @@ def build_app(
     attachment_store = Attachments(data_dir)
     nodes = NodeRegistry(data_dir)
     push = PushService(devices, public_url)
+    shutdown_event = asyncio.Event()
     oauth = None
     oauth_routes: list[Route] = []
     if public_url:
@@ -599,7 +628,8 @@ def build_app(
         if name == "harness_pick_folder" and (not getattr(request.state, "harness_owner", False) or getattr(request.state, "harness_peer", False)):
             return JSONResponse({"error": "Folder selection dialogs are only available on the local computer. Enter the path directly instead."}, 403)
         try:
-            arguments = await read_json(request)
+            limit = MAX_UPLOAD_BODY if name == "harness_upload_attachment" else MAX_BODY
+            arguments = await read_json(request, limit)
             result = await dispatch[name](**arguments)
             return JSONResponse(result, headers={"Cache-Control": "no-store"})
         except (ValueError, TypeError, KeyError, ValidationError) as error:
@@ -722,9 +752,12 @@ def build_app(
                 batch = devices.native_pending(identifier)
                 if batch is None:
                     return private_json({"enabled": False, "notifications": []}, 409)
-                if batch or time.monotonic() >= deadline or await request.is_disconnected():
+                if batch or shutdown_event.is_set() or time.monotonic() >= deadline or await request.is_disconnected():
                     return private_json({"enabled": True, "notifications": batch})
-                await asyncio.sleep(min(1, max(0, deadline - time.monotonic())))
+                try:
+                    await asyncio.wait_for(shutdown_event.wait(), timeout=min(1, max(0, deadline - time.monotonic())))
+                except asyncio.TimeoutError:
+                    pass
         except (ValueError, TypeError) as error:
             return private_json({"error": str(error)}, 400)
 
@@ -753,7 +786,10 @@ def build_app(
 
     async def list_nodes(_request: Request) -> Response:
         async def status(entry):
-            result = await NodeClient(nodes.get(entry["id"]), timeout=3).health()
+            try:
+                result = await NodeClient(nodes.get(entry["id"]), timeout=3).health()
+            except NodeError as error:
+                return {**entry, "online": False, "error": str(error)}
             health = result.pop("health", {})
             return {**result, "public_url": health.get("public_url"), "platform": health.get("platform")}
         peers = await asyncio.gather(*(status(entry) for entry in nodes.list()))
@@ -835,15 +871,18 @@ def build_app(
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
-        await controller.start()
-        monitor = asyncio.create_task(monitor_notifications(controller, nodes, push))
+        monitor = None
         try:
+            await controller.start()
+            monitor = asyncio.create_task(monitor_notifications(controller, nodes, push))
             async with mcp.session_manager.run():
                 yield
         finally:
-            monitor.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await monitor
+            shutdown_event.set()
+            if monitor is not None:
+                monitor.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await monitor
             await controller.close()
 
     app = Starlette(

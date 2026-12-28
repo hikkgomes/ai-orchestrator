@@ -31,6 +31,7 @@ class Store:
         self.connection.row_factory = sqlite3.Row
         self.connection.create_function("relay_casefold", 1, lambda value: str(value or "").casefold(), deterministic=True)
         self.connection.execute("PRAGMA journal_mode=WAL")
+        self.connection.execute("PRAGMA synchronous=NORMAL")
         self.connection.execute("PRAGMA foreign_keys=ON")
         self.connection.execute("PRAGMA busy_timeout=15000")
         self.connection.executescript("""
@@ -148,14 +149,29 @@ class Store:
 
     @contextlib.contextmanager
     def transaction(self):
+        if self.connection.in_transaction:
+            name = f"sp_{identifier()[:12]}"
+            self.connection.execute(f"SAVEPOINT {name}")
+            try:
+                yield
+            except BaseException:
+                if self.connection.in_transaction:
+                    self.connection.execute(f"ROLLBACK TO SAVEPOINT {name}")
+                    self.connection.execute(f"RELEASE SAVEPOINT {name}")
+                raise
+            else:
+                self.connection.execute(f"RELEASE SAVEPOINT {name}")
+            return
         self.connection.execute("BEGIN IMMEDIATE")
         try:
             yield
         except BaseException:
-            self.connection.execute("ROLLBACK")
+            if self.connection.in_transaction:
+                self.connection.execute("ROLLBACK")
             raise
         else:
-            self.connection.execute("COMMIT")
+            if self.connection.in_transaction:
+                self.connection.execute("COMMIT")
 
     @staticmethod
     def unpack(row):

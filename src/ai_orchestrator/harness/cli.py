@@ -194,7 +194,7 @@ def serve(options: Options, host: str, port: int, public_url: str | None, serve_
         kwargs = {"public_url": public_url} if public_url else {}
         app = build_app(controller, directory / "auth-token", **kwargs)
         write_connection(directory, host, port)
-        uvicorn.run(app, host=host, port=port, log_level="info", access_log=False, proxy_headers=False)
+        uvicorn.run(app, host=host, port=port, log_level="info", access_log=False, proxy_headers=False, timeout_graceful_shutdown=5)
     finally:
         lock.release()
 
@@ -404,14 +404,16 @@ def chat(options: Options, project: str | None, conversation_id: str | None, mes
         while True:
             state = client.tool("harness_conversation", conversation_id=conversation_id)
             user_message = next((item for item in state["messages"] if item["id"] == message_id), None)
-            if user_message and user_message["status"] not in {"queued", "processing"}:
+            if user_message is None:
+                raise ServiceError("The queued message could not be found in this conversation.")
+            if user_message["status"] not in {"queued", "processing"}:
                 if options.json_output:
                     _print(state)
                 else:
                     for item in state["messages"]:
                         if item["id"] > message_id and item["role"] in {"assistant", "system"}:
                             click.echo(item["content"])
-                    if user_message["status"] in {"blocked", "interrupted"}:
+                    if user_message["status"] in {"blocked", "interrupted", "waiting_for_quota"}:
                         click.echo(f"Message {user_message['status']}; the conversation was preserved.", err=True)
                 return
             time.sleep(0.5)

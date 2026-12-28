@@ -175,7 +175,8 @@ async def test_client_or_profile_change_discards_old_account_choices(tmp_path, m
     assert stale["status"] == "unavailable"
     assert [item["id"] for item in stale["models"]] == ["opus"]
     await catalogue.ensure(config())
-    assert len(calls) == 6
+    assert calls.count("claude") == 2
+    assert len(calls) == 4
     changed = config()
     changed["providers"]["codex"]["executable"] = "/new/client"
     assert catalogue.snapshot(changed)["providers"]["codex"]["status"] == "unavailable"

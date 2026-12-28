@@ -43,6 +43,8 @@ class DeviceStore:
         if self.path.is_symlink():
             raise ValueError("Device storage must be a regular private file.")
         with self.db() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS devices (
                     id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL,
@@ -73,8 +75,9 @@ class DeviceStore:
 
     @contextmanager
     def db(self):
-        db = sqlite3.connect(self.path, timeout=5)
+        db = sqlite3.connect(self.path, timeout=15)
         db.row_factory = sqlite3.Row
+        db.execute("PRAGMA busy_timeout=15000")
         try:
             with db:
                 yield db
@@ -248,6 +251,9 @@ class DeviceStore:
             db.execute("DELETE FROM native_inbox WHERE created<? OR device NOT IN "
                        "(SELECT id FROM devices WHERE expires>? AND native_notifications=1)",
                        (timestamp - NATIVE_ALERT_LIFETIME, timestamp))
+            db.execute("DELETE FROM outbox WHERE device NOT IN "
+                       "(SELECT id FROM devices WHERE expires>? AND subscription IS NOT NULL)",
+                       (timestamp,))
             db.execute("INSERT INTO cursors VALUES (?,?) ON CONFLICT(node) DO UPDATE SET "
                        "event_id=MAX(cursors.event_id,excluded.event_id)", (node, cursor))
 
@@ -360,7 +366,6 @@ def notification(event: dict, node: str) -> dict | None:
         "task.ready": "Work is ready", "task.integrated": "Changes applied",
         "task.blocked": "Relay needs attention", "task.failed": "Work needs attention",
         "task.waiting_for_quota": "Waiting for model access", "task.waiting_for_approval": "Approval needed",
-        "approval.requested": "Approval needed",
         "conversation.blocked": "Relay needs attention", "conversation.failed": "Relay needs attention",
         "conversation.waiting_for_quota": "Waiting for model access",
         "conversation.summarised": "Neon has replied",
@@ -404,7 +409,10 @@ async def monitor_notifications(controller, nodes, push: PushService) -> None:
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            log.debug("Notification source unavailable (%s).", type(error).__name__)
+            if node_id == "local":
+                log.warning("Local notification collector failed (%s).", type(error).__name__)
+            else:
+                log.debug("Notification source unavailable (%s).", type(error).__name__)
 
     while True:
         try:

@@ -246,8 +246,10 @@ async def discover_provider(provider: str, spec: dict) -> dict:
             async with _client([executable, "models"]) as process:
                 process.stdin.close()
                 output = await process.stdout.read(_MAX_OUTPUT + 1)
+                if len(output) > _MAX_OUTPUT:
+                    raise CatalogueError("Google returned an oversized model response.")
                 await process.wait()
-                if process.returncode or len(output) > _MAX_OUTPUT:
+                if process.returncode:
                     raise CatalogueError("Google could not list models. Check the signed-in Antigravity account.")
                 return {"source": "Google Antigravity models", "models": parse_agy_models(output.decode(errors="replace"))}
         raise CatalogueError("This provider has no supported model catalogue operation.")
@@ -353,17 +355,21 @@ class ModelCatalogue:
         result["updated_at"] = max(checked) if checked else None
         return result
 
-    def _needs_refresh(self, config: dict) -> bool:
-        for provider, spec in config["providers"].items():
-            entry = self._entries.get(provider)
-            elapsed = time.monotonic() - self._attempts.get(provider, 0)
-            if not entry or entry.get("signature") != client_signature(provider, spec):
-                return True
-            if provider not in self._validated and elapsed >= 30:
-                return True
-            if elapsed > self.ttl_seconds:
-                return True
+    def _provider_needs_refresh(self, provider: str, spec: dict) -> bool:
+        entry = self._entries.get(provider)
+        if not entry or entry.get("signature") != client_signature(provider, spec):
+            return True
+        if provider not in self._attempts:
+            return True
+        elapsed = time.monotonic() - self._attempts[provider]
+        if provider not in self._validated and elapsed >= 30:
+            return True
+        if elapsed > self.ttl_seconds:
+            return True
         return False
+
+    def _needs_refresh(self, config: dict) -> bool:
+        return any(self._provider_needs_refresh(provider, spec) for provider, spec in config["providers"].items())
 
     async def ensure(self, config: dict) -> dict:
         return await self._refresh(config, force=False)
@@ -373,7 +379,11 @@ class ModelCatalogue:
 
     async def _refresh(self, config: dict, *, force: bool) -> dict:
         async with self._lock:
-            if not force and not self._needs_refresh(config):
+            targets = list(config["providers"].items()) if force else [
+                (provider, spec) for provider, spec in config["providers"].items()
+                if self._provider_needs_refresh(provider, spec)
+            ]
+            if not targets:
                 return self.snapshot(config)
 
             async def one(provider: str, spec: dict) -> None:
@@ -389,6 +399,7 @@ class ModelCatalogue:
                         raise CatalogueError("The selected client or account changed during discovery. Refresh models to check the current account.")
                     self._entries[provider] = {"status": "ready", "message": "", "source": _text(discovered.get("source")) or _NAMES[provider], "checked_at": _now(), "models": copy.deepcopy(models), "signature": signature}
                     self._validated.add(provider)
+                    self._attempts[provider] = time.monotonic()
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:
@@ -397,10 +408,9 @@ class ModelCatalogue:
                     old_models = old.get("models", []) if old.get("signature") == started_signature else []
                     message = str(error) if isinstance(error, CatalogueError) else f"{_NAMES[provider]} model discovery timed out." if isinstance(error, TimeoutError) else f"{_NAMES[provider]} could not list models. Check the client installation and selected account, then refresh."
                     self._entries[provider] = {"status": "stale" if old_models else "unavailable", "message": message, "source": old.get("source", "Owner configuration"), "checked_at": old.get("checked_at"), "models": copy.deepcopy(old_models), "signature": started_signature}
-                finally:
                     self._attempts[provider] = time.monotonic()
 
-            await asyncio.gather(*(one(provider, spec) for provider, spec in config["providers"].items()))
+            await asyncio.gather(*(one(provider, spec) for provider, spec in targets))
             self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             descriptor, temporary = tempfile.mkstemp(prefix=".model-catalogue-", dir=self.path.parent)
             try:
