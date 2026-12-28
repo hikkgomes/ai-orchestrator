@@ -25,6 +25,46 @@ def tool_label(name: str) -> str:
     return "Using a native tool"
 
 
+_SECRET_HINT = re.compile(r"(?:token|secret|password|passwd|api[_-]?key|authorization|bearer|cookie|private[_-]?key)", re.I)
+
+
+def _short_path(raw: str) -> str:
+    parts = [p for p in str(raw).replace("\\", "/").split("/") if p]
+    if not parts:
+        return ""
+    return "/".join(parts[-2:]) if len(parts) > 1 else parts[-1]
+
+
+def _tool_detail(name: str, payload: object) -> str:
+    base = tool_label(name)
+    if not isinstance(payload, dict):
+        return base
+    lower = str(name).lower()
+    if lower in {"read", "read_file", "view_file", "view_file_outline"}:
+        path = payload.get("file_path") or payload.get("path") or payload.get("AbsolutePath")
+        short = _short_path(path) if isinstance(path, str) else ""
+        return f"Reading {short}" if short else base
+    if lower in {"edit", "write", "write_file", "replace_file_content", "multi_replace_file_content"}:
+        path = payload.get("file_path") or payload.get("path") or payload.get("TargetFile")
+        short = _short_path(path) if isinstance(path, str) else ""
+        return f"Updating {short}" if short else base
+    if lower in {"glob", "grep", "find_by_name", "grep_search", "search_files"}:
+        pattern = payload.get("pattern") or payload.get("Query") or payload.get("Pattern")
+        if isinstance(pattern, str) and pattern.strip() and not _SECRET_HINT.search(pattern):
+            text = " ".join(pattern.split())[:52]
+            return f"Searching: {text}"
+        return base
+    if lower in {"bash", "run_command", "command_execution", "shell", "terminal"}:
+        cmd = payload.get("command") or payload.get("CommandLine")
+        if isinstance(cmd, str) and cmd.strip() and not _SECRET_HINT.search(cmd):
+            first = " ".join(cmd.strip().splitlines()[0].split())
+            if len(first) > 72:
+                first = first[:71].rstrip() + "…"
+            return f"Running: {first}"
+        return base
+    return base
+
+
 def activity_event(provider: str, event: dict) -> tuple[str | None, str | None]:
     """Return a display label and an observed model ID, if reported."""
     kind = event.get("type") or event.get("event")
@@ -39,6 +79,13 @@ def activity_event(provider: str, event: dict) -> tuple[str | None, str | None]:
                     if item_type == "command_execution" and isinstance(item.get("exit_code"), int):
                         return "Command finished (exit %d)" % item["exit_code"], None
                     return "Tool returned a result", None
+                if item_type == "command_execution" and isinstance(item.get("command"), str):
+                    return _tool_detail(item_type, {"command": item["command"]}), None
+                if item_type == "file_change" and isinstance(item.get("changes"), list) and item["changes"]:
+                    first = item["changes"][0]
+                    path = first.get("path") if isinstance(first, dict) else None
+                    if isinstance(path, str):
+                        return _tool_detail("edit", {"path": path}), None
                 return tool_label(item_type), None
             if item_type == "agent_message" and kind == "item.completed":
                 return "Received a response", None
@@ -57,7 +104,7 @@ def activity_event(provider: str, event: dict) -> tuple[str | None, str | None]:
                 if not isinstance(part, dict):
                     continue
                 if part.get("type") == "tool_use":
-                    return tool_label(part.get("name", "")), None
+                    return _tool_detail(part.get("name", ""), part.get("input")), None
                 if part.get("type") == "tool_result":
                     return "Tool returned a result", None
                 if part.get("type") == "text" and kind == "assistant":
@@ -77,7 +124,7 @@ def activity_event(provider: str, event: dict) -> tuple[str | None, str | None]:
                         return "Tool reported an error", None
                     if info.get("output") is not None:
                         return "Tool returned a result", None
-                    return tool_label(info.get("name") or update.get("tool_name") or ""), None
+                    return _tool_detail(info.get("name") or update.get("tool_name") or "", info.get("input")), None
         if kind == "result":
             return "Finalising the response", None
     return None, None
@@ -118,7 +165,7 @@ def record_activity(call: dict, label: str | None, timestamp: str, model: str | 
         else:
             call["recent"].append({"label": label, "at": timestamp, "count": 1})
             # A brief visible activity summary, not a limit on worker execution.
-            del call["recent"][:-5]
+            del call["recent"][:-8]
 
 
 # Recognise standalone status enquiries for the independent read-only turn.

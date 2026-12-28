@@ -901,13 +901,31 @@ function renderTaskInspector() {
     if (nextSig === inspectorSignature && !panel.hidden) return;
     inspectorSignature = nextSig;
     panel.hidden = false;
+    const units: Value[] = full.units || [];
+    const activeUnit = units[summary.progress?.current_unit_index ?? summary.unit_index ?? 0] || units.at(-1);
+    const shortTitle = activeUnit?.title || summary.progress?.current_title || String(summary.goal || "Task details").trim().split("\n")[0];
     const titleEl = document.getElementById("inspector-title");
-    if (titleEl) titleEl.textContent = summary.goal || "Task details";
+    if (titleEl) {
+        titleEl.textContent = shortTitle.length > 100 ? `${shortTitle.slice(0, 99).trimEnd()}…` : shortTitle;
+        titleEl.title = shortTitle;
+    }
+    const eyebrowEl = document.getElementById("inspector-eyebrow");
+    if (eyebrowEl) {
+        const total = summary.progress?.total_units || units.length;
+        const current = Math.min((summary.progress?.current_unit_index ?? summary.unit_index ?? 0) + 1, Math.max(total, 1));
+        const stateLabel = (status(summary.status).textContent || summary.status || "").toUpperCase();
+        eyebrowEl.textContent = total ? `UNIT ${current} OF ${total} · ${stateLabel}` : stateLabel || "TASK INSPECTOR";
+    }
     const items: HTMLElement[] = [];
 
     if (inspectorTab === "overview") {
         if (live || runningStates.includes(summary.status)) {
             items.push(activityCard(live, { title: status(summary.status).textContent || summary.status, startedAt: summary.updated_at, pending: runningStates.includes(summary.status) }));
+        }
+        if (summary.goal && String(summary.goal).trim() !== shortTitle) {
+            const goalBox = disclosure(`inspector:${summary.id}:goal`, "Full task goal", "inspector-goal");
+            goalBox.append(node("p", String(summary.goal).trim(), "small-note inspector-goal-text"));
+            items.push(goalBox);
         }
         const checklist = node("div", "", "inspector-checklist");
         for (const [idx, unit] of (full.units || []).entries()) {

@@ -1752,7 +1752,8 @@ test('active work dock stays visible above composer and opens the tabbed task in
         assert.match(dock.textContent, /Running cargo test/);
         dock.querySelector('button.dock-btn').click();
         await until(() => !f.document.querySelector('#task-inspector').hidden);
-        assert.match(f.document.querySelector('#inspector-title').textContent, /Stabilise core crate/);
+        assert.match(f.document.querySelector('#inspector-title').textContent, /Core crate fixes/);
+        assert.match(f.document.querySelector('.inspector-goal-text').textContent, /Stabilise core crate/);
     } finally { f.close(); }
 });
 

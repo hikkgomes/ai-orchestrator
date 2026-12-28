@@ -46,10 +46,16 @@ export function activityCard(call: Value | undefined, options: { title: string; 
         const label = [model, call.effort].filter(Boolean).join(" · ");
         if (label) card.append(el("p", label, "activity-model"));
         card.append(el("p", call.label || "Working…", "activity-current"));
+        if (call.last_visible_update?.text) {
+            card.append(el("p", String(call.last_visible_update.text).slice(0, 260), "activity-update"));
+        }
         const recent: Value[] = call.recent || [];
-        if (recent.length > 1) {
+        const noisy = new Set(["Tool returned a result", "Received response output"]);
+        const prior = recent.slice(0, -1);
+        const filtered = prior.some(item => !noisy.has(item.label)) ? prior.filter(item => !noisy.has(item.label)) : prior;
+        if (filtered.length) {
             const history = el("ul", "", "activity-history");
-            for (const item of recent.slice(0, -1)) {
+            for (const item of filtered) {
                 history.append(el("li", item.label + (item.count > 1 ? " ×" + item.count : "")));
             }
             card.append(history);
