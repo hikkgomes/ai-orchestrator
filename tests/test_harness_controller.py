@@ -1342,3 +1342,22 @@ def test_blocked_task_does_not_prevent_independent_work_in_the_same_repository(t
         finally:
             await controller.close()
     run(scenario())
+
+
+def test_zero_change_task_integrates_without_touching_dirty_source(tmp_path, repository):
+    async def implement(spec, request, kwargs, count):
+        pass
+    async def scenario():
+        controller, project = await setup(tmp_path, repository, Worker(implementer=implement))
+        try:
+            (repository / "user-edit.txt").write_text("Uncommitted user work")
+            task = await controller.start_task(project["id"], "Push current branch", _delivery="apply")
+            await controller.wait_idle()
+            done = controller.task(task["id"])
+            assert done["status"] == "integrated"
+            assert (repository / "user-edit.txt").read_text() == "Uncommitted user work"
+            integration = next(r for r in done["receipts"] if r["kind"] == "integration")
+            assert integration["details"]["mode"] == "no-changes"
+        finally:
+            await controller.close()
+    run(scenario())
