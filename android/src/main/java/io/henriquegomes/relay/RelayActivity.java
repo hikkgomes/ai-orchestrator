@@ -16,9 +16,11 @@ import android.view.Gravity;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.webkit.CookieManager;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.SslErrorHandler;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -122,7 +124,8 @@ public final class RelayActivity extends Activity {
                 if (RelayOrigin.sameOrigin(RelaySettings.origin(RelayActivity.this), url)) return false;
                 // External references are opened only by an explicit user gesture.
                 String scheme = request.getUrl().getScheme();
-                if (request.isForMainFrame() && request.hasGesture() && "https".equalsIgnoreCase(scheme)) {
+                if (request.isForMainFrame() && request.hasGesture() &&
+                        ("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme) || "mailto".equalsIgnoreCase(scheme))) {
                     try { startActivity(new Intent(Intent.ACTION_VIEW, request.getUrl())); }
                     catch (RuntimeException ignored) { toast("No app can open this link."); }
                 }
@@ -131,6 +134,26 @@ public final class RelayActivity extends Activity {
             @Override public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
                 handler.cancel();
                 toast("Relay's HTTPS certificate could not be verified.");
+            }
+            @Override public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (request.isForMainFrame()) {
+                    toast("Relay could not load the workspace. Use Server → Reload to retry.");
+                }
+            }
+            @Override public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                if (web != null && web.getParent() instanceof ViewGroup) {
+                    ViewGroup parent = (ViewGroup) web.getParent();
+                    int index = parent.indexOfChild(web);
+                    ViewGroup.LayoutParams params = web.getLayoutParams();
+                    parent.removeView(web);
+                    web.destroy();
+                    web = new WebView(RelayActivity.this);
+                    configureWeb();
+                    parent.addView(web, index, params);
+                    String origin = RelaySettings.origin(RelayActivity.this);
+                    if (!origin.isEmpty()) web.loadUrl(origin + "/");
+                }
+                return true;
             }
             @Override public void onPageFinished(WebView view, String url) {
                 CookieManager.getInstance().flush();
@@ -163,7 +186,11 @@ public final class RelayActivity extends Activity {
                 if (attachment != null) attachment.onReceiveValue(null);
                 attachment = callback;
                 try {
-                    startActivityForResult(params.createIntent(), ATTACHMENT_PICKER);
+                    Intent picker = params.createIntent();
+                    if (params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                        picker.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                    }
+                    startActivityForResult(picker, ATTACHMENT_PICKER);
                 } catch (RuntimeException error) {
                     attachment.onReceiveValue(null);
                     attachment = null;
@@ -177,7 +204,19 @@ public final class RelayActivity extends Activity {
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == ATTACHMENT_PICKER && attachment != null) {
-            attachment.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data));
+            Uri[] results = null;
+            if (resultCode == RESULT_OK && data != null) {
+                if (data.getClipData() != null && data.getClipData().getItemCount() > 0) {
+                    int count = data.getClipData().getItemCount();
+                    results = new Uri[count];
+                    for (int i = 0; i < count; i++) {
+                        results[i] = data.getClipData().getItemAt(i).getUri();
+                    }
+                } else {
+                    results = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
+                }
+            }
+            attachment.onReceiveValue(results);
             attachment = null;
         }
     }

@@ -227,7 +227,7 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
         }
         webView.navigationDelegate = self
         webView.uiDelegate = self
-        webView.allowsBackForwardNavigationGestures = true
+        webView.allowsBackForwardNavigationGestures = false
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1180, height: 820),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
@@ -292,7 +292,6 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
     @objc private func showWindow() {
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        NSApp.dockTile.badgeLabel = nil
     }
 
     @objc private func connect() {
@@ -411,6 +410,7 @@ final class RelayApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavig
     }
 
     private func showError(_ message: String) {
+        showWindow()
         let alert = NSAlert()
         alert.messageText = "Relay"
         alert.informativeText = message

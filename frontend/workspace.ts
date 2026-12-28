@@ -63,12 +63,29 @@ let pickerBusy = false;
 function node<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", className = "") { const element = document.createElement(tag); element.textContent = text; element.className = className; return element; }
 function icon(name: string) { const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg"); svg.classList.add("icon"); svg.setAttribute("aria-hidden", "true"); const use = document.createElementNS("http://www.w3.org/2000/svg", "use"); use.setAttribute("href", `#icon-${name}`); svg.append(use); return svg; }
 function errorText(error: unknown) { return error instanceof Error ? error.message : String(error); }
-function banner(message = "") { $("banner").textContent = message; $("banner").hidden = !message; }
+function banner(message = "") {
+    const el = $("banner");
+    if (!message) {
+        el.replaceChildren();
+        el.hidden = true;
+        return;
+    }
+    const text = node("span", message);
+    const close = node("button", "×", "banner-dismiss");
+    close.type = "button";
+    close.setAttribute("aria-label", "Dismiss notice");
+    close.onclick = () => banner("");
+    el.replaceChildren(text, close);
+    el.hidden = false;
+}
+function isAbortError(error: unknown) {
+    if (error instanceof DOMException && error.name === "AbortError") return true;
+    const text = errorText(error).trim();
+    return /^(?:fetch is aborted|the operation was aborted\.?|signal is aborted)/i.test(text);
+}
 function showError(error: unknown) {
-    if (error instanceof DOMException && error.name === "AbortError") return;
-    const text = errorText(error);
-    if (/^(?:fetch is aborted|the operation was aborted\.?|signal is aborted)/i.test(text.trim())) return;
-    banner(text);
+    if (isAbortError(error)) return;
+    banner(errorText(error));
 }
 function nodeName() { return nodes.find(item => item.id === selectedNode)?.name || nodes.find(item => item.id === selectedNode)?.label || selectedNode; }
 function operationKey(key: string, nodeId = selectedNode) { return `${nodeId}:${key}`; }
@@ -86,6 +103,17 @@ function recordedTeam(unit: Value) {
     return [unit.planner ? name(unit.planner, "planner") + " plans" : "", name(unit.implementer, "implementer") + " builds", reviewers.length ? reviewers.map((provider: string) => name(provider, "reviewer")).join(", ") + " reviews" : ""].filter(Boolean).join(" · ");
 }
 const runningStates = ["queued", "planning", "implementing", "validating", "reviewing", "discussing", "running", "cancelling"];
+function taskPriority(statusName: string) {
+    if (statusName === "waiting_for_approval") return 0;
+    if (runningStates.includes(statusName)) return 1;
+    if (statusName === "ready") return 2;
+    if (["blocked", "interrupted", "waiting_for_quota"].includes(statusName)) return 3;
+    return 4;
+}
+function timestampValue(iso?: string | null) {
+    const parsed = iso ? Date.parse(iso) : NaN;
+    return Number.isNaN(parsed) ? 0 : parsed;
+}
 function status(value: string) {
     const labels: Record<string, string> = { queued: "Waiting", planning: "Planning", implementing: "Building", validating: "Checking", reviewing: "Reviewing", blocked: "Needs attention", interrupted: "Interrupted", ready: "Ready to apply", integrated: "Changes applied", cancelled: "Stopped", completed: "Done", processing: "Replying", discussing: "Discussing", waiting_for_quota: "Waiting for quota", waiting_for_approval: "Needs approval", cancelling: "Stopping" };
     const category = runningStates.includes(value) || value === "processing" ? "running" : ["blocked", "interrupted", "waiting_for_quota", "waiting_for_approval"].includes(value) ? "blocked" : ["ready", "integrated", "completed", "passed"].includes(value) ? "ready" : "";
@@ -200,6 +228,8 @@ function showUnlock() {
     }
     $("unlock").hidden = false;
     $("workspace").hidden = true;
+    const reconnect = document.getElementById("desktop-reconnect");
+    if (reconnect) reconnect.hidden = !window.relayDesktop;
     nativeSessionRefreshEnabled = false;
     stopped = true;
     if (desktopMonitorTimer) clearTimeout(desktopMonitorTimer);
@@ -299,7 +329,7 @@ function renderNavigation() {
     scheduleSearch();
     const query = folded(queryText());
     const rows = [...(snapshot.conversations || []).map((chat: Value) => ({ key: chat.id, title: chat.title || "Untitled chat", projectId: chat.project_id, updatedAt: chat.updated_at, status: chat.status, preview: typeof chat.latest_message === "string" ? chat.latest_message : chat.latest_message?.content || "", draft: false })), ...drafts.unsentChats().map(draft => ({ key: draft.key, title: draft.title || draft.message.trim().split("\n")[0].slice(0, 80) || "New chat", projectId: draft.projectId, updatedAt: draft.updatedAt, status: "draft", preview: draft.message, draft: true }))];
-    rows.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+    rows.sort((a, b) => timestampValue(b.updatedAt) - timestampValue(a.updatedAt));
     const list = $("conversations");
     list.replaceChildren();
     const groups = new Map<string, { name: string; project?: Value; chats: typeof rows }>();
@@ -333,7 +363,10 @@ function renderNavigation() {
         for (const chat of group.chats) {
             const button = node("button", "", `chat-item ${chat.key === drafts.active ? "selected" : ""}`);
             const title = node("span", chat.title, "chat-title");
-            const progress = (snapshot.tasks || []).find((task: Value) => task.conversation_id === chat.key && [...runningStates, "blocked", "interrupted", "ready", "waiting_for_quota", "waiting_for_approval"].includes(task.status));
+            title.title = chat.title;
+            const progress = (snapshot.tasks || [])
+                .filter((task: Value) => task.conversation_id === chat.key && [...runningStates, "blocked", "interrupted", "ready", "waiting_for_quota", "waiting_for_approval"].includes(task.status))
+                .sort((a: Value, b: Value) => taskPriority(a.status) - taskPriority(b.status) || timestampValue(b.updated_at) - timestampValue(a.updated_at))[0];
             const state = progress?.status || chat.status;
             const heading = node("span", "", "chat-item-heading");
             heading.append(title);
@@ -468,7 +501,9 @@ function renderHeader() {
     const customStages = settings.routing.planning !== "auto" || Boolean(settings.routing.planner) || settings.routing.review !== "auto" || settings.routing.independent_review || Boolean(settings.routing.confirm_publish);
     $("routing-chip-label").textContent = settings.routing.mode === "manual" ? "Custom team" : customModels ? "Custom models" : customStages ? "Custom workflow" : "Auto";
     $("routing-chip").title = ["Chat settings", settings.instructions ? "Custom instructions" : "", customModels ? "Custom models" : "", customStages ? "Custom workflow" : ""].filter(Boolean).join(" · ");
-    $("routing-chip").classList.toggle("customised", Boolean(settings.instructions) || customModels || customStages || settings.routing.mode === "manual");
+    const hasCustomSettings = Boolean(settings.instructions) || customModels || customStages || settings.routing.mode === "manual";
+    $("routing-chip").classList.toggle("customised", hasCustomSettings);
+    $("chat-settings-button").classList.toggle("customised", hasCustomSettings);
     $("prompt-chip").classList.toggle("customised", Boolean(draft.promptOverrides));
     $("prompt-chip-label").textContent = draft.promptOverrides ? "Message override" : "This message";
     $("draft-status").textContent = sending.has(operationKey(drafts.active)) ? "Sending…" : draft.message ? "Draft saved" : "";
@@ -527,7 +562,7 @@ function renderConversation() {
         container.append(banner);
     }
     const latestUserMessage = [...messages].reverse().find((item: Value) => item.role === "user");
-    const hasPermissionRetry = Boolean(latestUserMessage && messages.some((item: Value) => item.role === "system" && item.pending_action?.kind === "permission" && item.pending_action?.message_id === latestUserMessage.id));
+    const hasPermissionRetry = Boolean(latestUserMessage && latestUserMessage.status === "blocked" && messages.some((item: Value) => item.role === "system" && item.pending_action?.kind === "permission" && item.pending_action?.message_id === latestUserMessage.id));
     let lastDay = "";
     for (const item of items) {
         const parsed = parseDate(item.date);
@@ -665,12 +700,22 @@ function renderConversation() {
     container.scrollTop = nearBottom ? container.scrollHeight : oldScroll;
 }
 let inspectedTaskId: string | null = null;
+let dockTaskId: string | null = null;
+let dockSignature = "";
+let inspectorSignature = "";
 let inspectorTab: "overview" | "changes" | "checks" | "agents" = "overview";
 const closeInspectorBtn = document.getElementById("close-task-inspector");
-if (closeInspectorBtn) closeInspectorBtn.onclick = () => { inspectedTaskId = null; renderTaskInspector(); };
+if (closeInspectorBtn) closeInspectorBtn.onclick = () => {
+    inspectedTaskId = null;
+    inspectorSignature = "";
+    dockSignature = "";
+    renderTaskInspector();
+    renderActiveWorkDock();
+};
 document.querySelectorAll<HTMLButtonElement>("#inspector-tabs .inspector-tab").forEach(button => {
     button.onclick = () => {
         inspectorTab = (button.dataset.tab as typeof inspectorTab) || "overview";
+        inspectorSignature = "";
         document.querySelectorAll<HTMLButtonElement>("#inspector-tabs .inspector-tab").forEach(tab => {
             const active = tab === button;
             tab.classList.toggle("active", active);
@@ -681,6 +726,8 @@ document.querySelectorAll<HTMLButtonElement>("#inspector-tabs .inspector-tab").f
 });
 function openInspector(task: Value, tab?: typeof inspectorTab) {
     inspectedTaskId = task.id;
+    inspectorSignature = "";
+    dockSignature = "";
     if (tab) {
         inspectorTab = tab;
         document.querySelectorAll<HTMLButtonElement>("#inspector-tabs .inspector-tab").forEach(button => {
@@ -689,30 +736,37 @@ function openInspector(task: Value, tab?: typeof inspectorTab) {
             button.setAttribute("aria-selected", String(active));
         });
     }
-    openDetails.add(task.id);
-    void loadTaskDetails(task);
+    void loadTaskDetails(task).catch(showError);
     renderTaskInspector();
+    renderActiveWorkDock();
 }
 function renderActiveWorkDock() {
     const dock = document.getElementById("active-work-dock");
     if (!dock) return;
     const activeStates = new Set([...runningStates, "waiting_for_approval", "waiting_for_quota", "blocked", "interrupted", "ready"]);
-    const rank = (statusName: string) => runningStates.includes(statusName) ? 0 : statusName === "waiting_for_approval" ? 1 : statusName === "ready" ? 2 : 3;
     const ownTasks: Value[] = (snapshot.tasks || [])
         .filter((t: Value) => t.conversation_id === drafts.active && activeStates.has(t.status))
-        .sort((a: Value, b: Value) => rank(a.status) - rank(b.status));
-    const task = ownTasks[0];
-    if (!task) {
-        dock.hidden = true;
-        dock.replaceChildren();
+        .sort((a: Value, b: Value) => taskPriority(a.status) - taskPriority(b.status) || timestampValue(b.updated_at) - timestampValue(a.updated_at));
+    if (!ownTasks.length) {
+        dockTaskId = null;
+        if (!dock.hidden) {
+            dock.hidden = true;
+            dock.replaceChildren();
+            dockSignature = "";
+        }
         return;
     }
+    const task = ownTasks.find(t => t.id === dockTaskId) || ownTasks[0];
+    dockTaskId = task.id;
+    const calls: Value[] = (snapshot.active_activity || []).filter((c: Value) => c.task_id === task.id);
+    const live = calls[0];
+    const nextSig = JSON.stringify([task.id, task.status, task.unit_index, task.updated_at, task.error, task.pending_action, task.progress, live, ownTasks.length, inspectedTaskId === task.id, taskActions.has(operationKey(task.id))]);
+    if (nextSig === dockSignature && !dock.hidden) return;
+    dockSignature = nextSig;
     dock.hidden = false;
     const isRunning = runningStates.includes(task.status);
     const tone = isRunning ? "running" : task.status === "ready" ? "ready" : "attention";
     dock.className = `active-work-dock tone-${tone}`;
-    const calls: Value[] = (snapshot.active_activity || []).filter((c: Value) => c.task_id === task.id);
-    const live = calls[0];
     const currentUnit = (task.units || [])[task.progress?.current_unit_index ?? task.unit_index ?? 0] || (task.units || []).slice(-1)[0];
     const title = task.progress?.current_title || currentUnit?.title || task.goal || "Active task";
 
@@ -722,7 +776,18 @@ function renderActiveWorkDock() {
     glyph.setAttribute("aria-hidden", "true");
     left.append(glyph, status(task.status), node("strong", title.length > 110 ? `${title.slice(0, 109).trimEnd()}…` : title, "dock-title"));
     if (ownTasks.length > 1) {
-        left.append(node("span", `+${ownTasks.length - 1} parallel`, "dock-pill"));
+        const idx = ownTasks.findIndex(t => t.id === task.id);
+        const switcher = node("button", `${idx + 1}/${ownTasks.length} · +${ownTasks.length - 1} parallel`, "dock-pill dock-pill-btn");
+        switcher.type = "button";
+        switcher.title = "Switch active task";
+        switcher.onclick = () => {
+            const next = ownTasks[(idx + 1) % ownTasks.length];
+            dockTaskId = next.id;
+            dockSignature = "";
+            if (inspectedTaskId) openInspector(next);
+            else renderActiveWorkDock();
+        };
+        left.append(switcher);
     }
     top.append(left);
 
@@ -730,8 +795,13 @@ function renderActiveWorkDock() {
     const inspectBtn = node("button", inspectedTaskId === task.id ? "Hide inspector" : "Inspector", "secondary dock-btn");
     inspectBtn.type = "button";
     inspectBtn.onclick = () => {
-        if (inspectedTaskId === task.id) { inspectedTaskId = null; renderTaskInspector(); }
-        else openInspector(task);
+        if (inspectedTaskId === task.id) {
+            inspectedTaskId = null;
+            inspectorSignature = "";
+            dockSignature = "";
+            renderTaskInspector();
+            renderActiveWorkDock();
+        } else openInspector(task);
     };
     actions.append(inspectBtn);
     const liveApproval = task.pending_action?.kind === "tool_approval" && task.pending_action.live === true && task.pending_action.id;
@@ -748,11 +818,11 @@ function renderActiveWorkDock() {
         resumeBtn.onclick = () => runTaskAction("harness_resume_task", task.id);
         actions.append(resumeBtn);
         if (task.status !== "cancelled") {
-            const dismissBtn = node("button", "Dismiss", "quiet dock-btn");
-            dismissBtn.type = "button";
-            dismissBtn.disabled = taskActions.has(operationKey(task.id));
-            dismissBtn.onclick = () => runTaskAction("harness_cancel_task", task.id);
-            actions.append(dismissBtn);
+            const cancelBtn = node("button", "Cancel task", "quiet dock-btn");
+            cancelBtn.type = "button";
+            cancelBtn.disabled = taskActions.has(operationKey(task.id));
+            cancelBtn.onclick = () => runTaskAction("harness_cancel_task", task.id);
+            actions.append(cancelBtn);
         }
     } else if (task.status === "ready") {
         const applyBtn = node("button", "Apply changes", "primary dock-btn");
@@ -775,7 +845,7 @@ function renderActiveWorkDock() {
         }
         meta.append(segs, node("span", `Unit ${Math.min(activeIndex + 1, total)}/${total}`, "dock-unit-label"));
     }
-    const liveModel = live?.observed_model || live?.model || (currentUnit?.implementer ? providerLabel(currentUnit.implementer) : "");
+    const liveModel = live?.observed_model || live?.model || (task.status === "implementing" && currentUnit?.implementer ? providerLabel(currentUnit.implementer) : "");
     if (liveModel) meta.append(node("span", liveModel, "dock-pill"));
     const liveText = live?.label || (task.pending_action?.reason ? String(task.pending_action.reason).split("\n")[0].slice(0, 140) : task.error ? String(task.error).split("\n")[0].slice(0, 140) : "");
     if (liveText) meta.append(node("span", liveText, "dock-live-text"));
@@ -801,6 +871,10 @@ function renderActiveWorkDock() {
             buttons.append(btn);
         }
         bar.append(buttons);
+        if (approval.input && Object.keys(approval.input).length) {
+            const preview = typeof approval.input === "string" ? approval.input : JSON.stringify(approval.input, null, 2);
+            bar.append(node("pre", preview.slice(0, 400), "dock-approval-input"));
+        }
         parts.push(bar);
     }
     dock.replaceChildren(...parts);
@@ -811,23 +885,27 @@ function renderTaskInspector() {
     const body = document.getElementById("inspector-body");
     if (!panel || !body) return;
     if (!inspectedTaskId) {
-        panel.hidden = true;
+        if (!panel.hidden) { panel.hidden = true; inspectorSignature = ""; }
         return;
     }
     const summary = (snapshot.tasks || []).find((t: Value) => t.id === inspectedTaskId);
     if (!summary) {
         panel.hidden = true;
+        inspectorSignature = "";
         return;
     }
+    const full = taskDetails.get(summary.id) || summary;
+    const diff = taskDiffs.get(summary.id);
+    const live = (snapshot.active_activity || []).find((c: Value) => c.task_id === summary.id);
+    const nextSig = JSON.stringify([summary.id, inspectorTab, summary.status, summary.updated_at, live, full.units, full.receipts?.length, full.discussion?.length, diff]);
+    if (nextSig === inspectorSignature && !panel.hidden) return;
+    inspectorSignature = nextSig;
     panel.hidden = false;
     const titleEl = document.getElementById("inspector-title");
     if (titleEl) titleEl.textContent = summary.goal || "Task details";
-    const full = taskDetails.get(summary.id) || summary;
-    const diff = taskDiffs.get(summary.id);
     const items: HTMLElement[] = [];
 
     if (inspectorTab === "overview") {
-        const live = (snapshot.active_activity || []).find((c: Value) => c.task_id === summary.id);
         if (live || runningStates.includes(summary.status)) {
             items.push(activityCard(live, { title: status(summary.status).textContent || summary.status, startedAt: summary.updated_at, pending: runningStates.includes(summary.status) }));
         }
@@ -854,27 +932,25 @@ function renderTaskInspector() {
     } else if (inspectorTab === "checks") {
         const receipts: Value[] = full.receipts || [];
         if (!receipts.length) items.push(node("p", "No check or review receipts recorded yet.", "small-note"));
-        for (const receipt of [...receipts].reverse()) {
-            const card = node("details", "", "receipt inspector-receipt");
+        for (const [rIdx, receipt] of [...receipts].reverse().entries()) {
             const model = receipt.details?.model || receipt.details?.requested_model || receipt.requested_model;
             const cmd = Array.isArray(receipt.details?.argv) ? receipt.details.argv.join(" ") : "";
             const label = [receipt.kind || receipt.role || "Receipt", cmd || (receipt.provider ? providerLabel(receipt.provider) : ""), model, receipt.status].filter(Boolean).join(" · ");
-            card.append(node("summary", label), node("pre", JSON.stringify(receipt, null, 2)));
+            const card = disclosure(`inspector:${summary.id}:receipt:${receipt.id ?? rIdx}`, label, "inspector-receipt");
+            card.append(node("pre", JSON.stringify(receipt, null, 2)));
             items.push(card);
         }
     } else if (inspectorTab === "agents") {
         const discussion: Value[] = full.discussion || [];
         if (!discussion.length) items.push(node("p", "Worker messages appear here once agents start.", "small-note"));
-        for (const message of discussion) {
-            const entry = node("details", "", "receipt worker-inspector-entry");
+        for (const [mIdx, message] of discussion.entries()) {
             const usage = message.metadata?.native_usage;
             const usageText = usage && typeof usage === "object"
                 ? Object.entries(usage).map(([k, v]) => `${k.replace(/_/g, " ")}: ${Number(v).toLocaleString()}`).join(", ")
                 : "";
-            entry.append(
-                node("summary", [providerLabel(message.provider), message.model, message.role, message.direction, usageText ? `tokens (${usageText})` : ""].filter(Boolean).join(" · ")),
-                node("pre", String(message.content || ""), "worker-message-content"),
-            );
+            const label = [providerLabel(message.provider), message.model, message.role, message.direction, usageText ? `tokens (${usageText})` : ""].filter(Boolean).join(" · ");
+            const entry = disclosure(`inspector:${summary.id}:agent:${message.id ?? mIdx}`, label, "worker-inspector-entry");
+            entry.append(node("pre", String(message.content || ""), "worker-message-content"));
             items.push(entry);
         }
     }
@@ -915,9 +991,11 @@ function renderLiveActivity() {
     let area = container.querySelector<HTMLElement>(".reply-live-activity");
     if (!pending && !reply) { area?.remove(); return; }
     if (!area) {
+        const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 120;
         area = node("section", "", "reply-live-activity");
         container.append(area);
         container.parentElement!.classList.remove("empty-chat");
+        if (nearBottom) container.scrollTop = container.scrollHeight;
     }
     const signature = JSON.stringify([pending?.id, pending?.status, reply]);
     if (area.dataset.activitySignature === signature) return;
@@ -989,6 +1067,21 @@ function renderWork(task: Value) {
         button.onclick = () => runTaskAction(name, task.id);
         controls.append(button);
     }
+    const inspectCard = node("button", inspectedTaskId === task.id ? "Hide inspector" : "Inspector", "quiet");
+    inspectCard.type = "button";
+    inspectCard.onclick = () => {
+        if (inspectedTaskId === task.id) {
+            inspectedTaskId = null;
+            inspectorSignature = "";
+            dockSignature = "";
+            renderTaskInspector();
+            renderActiveWorkDock();
+            renderConversation();
+        } else {
+            openInspector(task);
+        }
+    };
+    controls.append(inspectCard);
     const detail = node("button", openDetails.has(task.id) ? "Hide details" : "Details", "quiet");
     detail.setAttribute("aria-expanded", String(openDetails.has(task.id)));
     detail.onclick = async () => {
@@ -1138,6 +1231,10 @@ async function selectChat(key: string, saveCurrent = true) {
     selectionRevision++;
     conversationRequest++;
     conversation = null;
+    inspectedTaskId = null;
+    dockTaskId = null;
+    dockSignature = "";
+    inspectorSignature = "";
     renderedVersion = "";
     drafts.select(key);
     closeNavigation();
@@ -1148,6 +1245,8 @@ async function selectChat(key: string, saveCurrent = true) {
     renderNavigation();
     renderHeader();
     renderWelcome();
+    if (isDraft()) renderLiveActivity();
+    else { renderActiveWorkDock(); renderTaskInspector(); }
     if (!isDraft()) {
         const revision = selectionRevision;
         const request = ++conversationRequest;
@@ -1188,7 +1287,7 @@ async function refresh() {
         conversation = result;
     }
     renderConversation();
-    await Promise.all((snapshot.tasks || []).filter((task: Value) => task.conversation_id === key && openDetails.has(task.id) && taskDetailVersions.get(task.id) !== JSON.stringify(task)).map((task: Value) => loadTaskDetails(task)));
+    await Promise.all((snapshot.tasks || []).filter((task: Value) => (openDetails.has(task.id) || inspectedTaskId === task.id) && taskDetailVersions.get(task.id) !== JSON.stringify(task)).map((task: Value) => loadTaskDetails(task).catch(() => {})));
     connection(true);
 }
 async function poll() {
@@ -1214,7 +1313,9 @@ async function poll() {
         failedPolls = 0;
     }
     catch (problem) {
+        if (nodeId !== selectedNode) return;
         failedPolls++;
+        if (isAbortError(problem) && failedPolls < 2) return;
         connection(false);
         banner(`Connection interrupted. Your saved work is kept. ${errorText(problem)}`);
     }
@@ -1389,7 +1490,7 @@ async function pickFolder(purpose: "open" | "parent") {
     }
 }
 $("message-form").onsubmit = event => { event.preventDefault(); sendMessage(); };
-$<HTMLTextAreaElement>("message-input").oninput = () => { saveDraft(); resizeComposer(); renderHeader(); renderNavigation(); };
+$<HTMLTextAreaElement>("message-input").oninput = () => { saveDraft(); resizeComposer(); renderHeader(); if (isDraft()) renderNavigation(); };
 $<HTMLTextAreaElement>("message-input").onkeydown = event => {
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
         event.preventDefault();
@@ -1503,6 +1604,23 @@ document.addEventListener("click", event => {
     if (!$("project-popover").contains(target) && !$("project-chip").contains(target))
         closeProjectPicker();
 });
+const desktopReconnect = document.getElementById("desktop-reconnect");
+if (desktopReconnect) desktopReconnect.onclick = async () => {
+    $("unlock-error").textContent = "";
+    try {
+        if (window.relayDesktop) localStorage.removeItem(nativeSessionLockKey);
+        nativeSessionExplicitlyLocked = false;
+        nativeSessionRefreshEnabled = true;
+        if (await refreshNativeSession(nativeSessionRevision)) {
+            await initialiseClient();
+            await start();
+            return;
+        }
+        location.reload();
+    } catch (problem) {
+        $("unlock-error").textContent = errorText(problem);
+    }
+};
 $("unlock-form").onsubmit = async (event) => {
     event.preventDefault();
     try {
@@ -1605,10 +1723,11 @@ async function switchNode(nodeId: string) {
     try { localStorage.setItem("relay-active-node", nodeId); } catch { /* Optional preference. */ }
     drafts = draftStores.get(nodeId) || new ChatDrafts(nodeId); draftStores.set(nodeId, drafts);
     conversation = null; snapshot = { projects: [], conversations: [], tasks: [] }; cursor = 0;
+    inspectedTaskId = null; dockTaskId = null; dockSignature = ""; inspectorSignature = "";
     taskDetails.clear(); taskDiffs.clear(); taskDetailRequests.clear(); taskDetailVersions.clear(); openDetails.clear(); expandedDisclosures.clear();
     renderedVersion = "";
     $<HTMLTextAreaElement>("message-input").value = drafts.get().message;
-    closeNavigation(); closeProjectPicker(); renderNodes(); renderNavigation(); renderHeader(); renderWelcome(); resizeComposer(); banner();
+    closeNavigation(); closeProjectPicker(); renderNodes(); renderNavigation(); renderHeader(); renderWelcome(); renderLiveActivity(); resizeComposer(); banner();
     connection(false, `Connecting to ${nodeName()}…`);
     try { await refresh(); cursor = snapshot.event_cursor || 0; }
     catch (error) { showError(error); connection(false, `${nodeName()} unavailable`); }
@@ -1765,7 +1884,7 @@ async function openFromDeepLink(detail: { nodeId?: string; conversationId?: stri
         if (detail.taskId) {
             openDetails.add(detail.taskId);
             const target = (snapshot.tasks || []).find((item: Value) => item.id === detail.taskId) || { id: detail.taskId };
-            void loadTaskDetails(target);
+            void loadTaskDetails(target).catch(showError);
             renderConversation();
         }
     } catch (error) { showError(error); }
@@ -1866,7 +1985,16 @@ window.addEventListener("pageshow", event => {
 });
 function syncOnWake() {
     if (!stopped && !document.hidden) {
-        void refresh().catch(() => {});
+        void refresh().then(() => {
+            if (failedPolls) {
+                failedPolls = 0;
+                banner();
+            }
+            if (!polling && !stopped) {
+                if (pollTimer) clearTimeout(pollTimer);
+                pollTimer = setTimeout(poll, 1000);
+            }
+        }).catch(() => {});
     }
 }
 document.addEventListener("visibilitychange", syncOnWake);

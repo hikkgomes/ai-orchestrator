@@ -21,6 +21,7 @@ export class ChatSettingsEditor {
 
     constructor(private call: Call, private context: () => Context, private saved: (key: string, settings: ChatSettings | null, scope: string, prompt: boolean) => Promise<void> | void) {
         this.scopedCall = call;
+        $("chat-settings-dialog").addEventListener("close", () => { this.generation++; });
         $("chat-settings-form").onsubmit = event => { event.preventDefault(); this.save(); };
         document.querySelectorAll<HTMLInputElement>('input[name="chat-routing-mode"]').forEach(input => { input.onchange = () => this.updateMode(); });
         $("chat-planning").onchange = () => this.updateMode();
@@ -83,7 +84,12 @@ export class ChatSettingsEditor {
             this.busy(false);
             if ((this.options.profiles || []).some((profile: Value) => ["stale", "unavailable"].includes(profile.catalogue_status))) await this.refreshModels();
         } catch (problem) {
-            if (request === this.generation) $("chat-settings-error").textContent = errorText(problem);
+            if (request === this.generation) {
+                $("chat-settings-form").querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>("input, textarea, select").forEach(input => { input.disabled = false; });
+                this.busy(false);
+                $("settings-scope").textContent = "Could not load settings.";
+                $("chat-settings-error").textContent = errorText(problem);
+            }
         }
     }
 

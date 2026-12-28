@@ -25,6 +25,7 @@ public final class RelayAlertService extends Service {
     private static final int ALERT_ID = 102;
     private volatile boolean stopping;
     private Thread worker;
+    private String workerOrigin;
     private RelayHttp http;
 
     static void channels(Context context) {
@@ -86,23 +87,32 @@ public final class RelayAlertService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && PAUSE.equals(intent.getAction())) {
-            pause(this);
-            return START_NOT_STICKY;
-        }
-        if (!RelaySettings.enabled(this) || RelaySettings.origin(this).isEmpty() || !permitted(this)) {
-            RelaySettings.status(this, "Open Relay to enable native alerts.");
-            stopSelf();
-            return START_NOT_STICKY;
-        }
+        String currentOrigin = RelaySettings.origin(this);
         Notification notice = connection(worker == null ? "Connecting to your Relay server…" :
                 RelaySettings.get(this).getString(RelaySettings.STATUS, "Connected. Waiting for task alerts."));
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(SERVICE_ID, notice, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
         } else startForeground(SERVICE_ID, notice);
+        if (intent != null && PAUSE.equals(intent.getAction())) {
+            pause(this);
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (!RelaySettings.enabled(this) || currentOrigin.isEmpty() || !permitted(this)) {
+            RelaySettings.status(this, "Open Relay to enable native alerts.");
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (worker != null && (!worker.isAlive() || !currentOrigin.equals(workerOrigin))) {
+            if (http != null) http.cancel();
+            worker.interrupt();
+            worker = null;
+            workerOrigin = null;
+        }
         if (worker == null) {
             http = new RelayHttp();
-            worker = new Thread(() -> listen(RelaySettings.origin(this)), "Relay alerts");
+            workerOrigin = currentOrigin;
+            worker = new Thread(() -> listen(currentOrigin), "Relay alerts");
             worker.start();
         }
         return START_STICKY;

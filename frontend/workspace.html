@@ -28,7 +28,7 @@
     <div class="pair-target"><span>Connecting to</span><strong id="pair-target"></strong></div>
     <p id="pair-instructions"></p>
     <form id="pair-form"><label for="pair-code">Pairing code</label><input id="pair-code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX" required><label for="device-name">Device name</label><input id="device-name" autocomplete="off" placeholder="My phone" maxlength="80" required><button class="primary" type="submit">Connect device</button></form>
-    <p id="pair-error" class="error-text" role="alert"></p><details class="local-unlock" id="local-unlock"><summary>Use a local access token</summary>
+    <p id="pair-error" class="error-text" role="alert"></p><button id="desktop-reconnect" class="primary" type="button" hidden>Reconnect Relay</button><details class="local-unlock" id="local-unlock"><summary>Use a local access token</summary>
     <form id="unlock-form"><label for="access-token">Access token</label><input id="access-token" type="password" autocomplete="off" required><button class="primary" type="submit">Open Relay</button></form><p id="unlock-error" class="error-text" role="alert"></p></details>
   </div></section>
   <div id="workspace" class="workspace" hidden>

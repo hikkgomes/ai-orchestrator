@@ -188,7 +188,7 @@ p {
 }
 .workspace {
   display: grid;
-  grid-template-columns: 270px minmax(0, 1fr);
+  grid-template-columns: 270px minmax(0, 1fr) auto;
   height: 100dvh;
   min-height: 360px;
   overflow: hidden;
@@ -454,6 +454,13 @@ p {
   border: 1px solid var(--line);
   color: var(--ink);
 }
+.dock-pill-btn {
+  cursor: pointer;
+}
+.dock-pill-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
 .dock-live-text {
   flex: 1;
   min-width: 120px;
@@ -466,9 +473,21 @@ p {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  flex-wrap: wrap;
   padding-top: 8px;
   border-top: 1px solid var(--line);
   font-size: 12px;
+}
+.dock-approval-input {
+  width: 100%;
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  font-size: 11px;
+  max-height: 84px;
+  overflow: auto;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
 }
 .task-inspector {
   width: 420px;
@@ -748,6 +767,9 @@ p {
   width: 16px;
   height: 16px;
 }
+.chat-settings-trigger.customised {
+  color: var(--accent);
+}
 .conversation-body {
   display: flex;
   flex-direction: column;
@@ -763,7 +785,6 @@ p {
   padding: 30px 42px 12px;
   min-height: 0;
   scrollbar-width: thin;
-  scroll-behavior: smooth;
 }
 .message {
   margin: 0 auto 29px;
@@ -1230,6 +1251,22 @@ p {
   color: var(--amber);
   flex-shrink: 0;
   overflow-wrap: anywhere;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.banner-dismiss {
+  background: transparent;
+  color: inherit;
+  border: 0;
+  padding: 2px 6px;
+  font-size: 15px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+.banner-dismiss:hover {
+  background: #ffffff15;
 }
 .unlock {
   height: 100dvh;
@@ -1712,7 +1749,7 @@ dialog h2 {
 }
 @media (max-width: 1050px) {
   .workspace {
-    grid-template-columns: 230px minmax(0, 1fr);
+    grid-template-columns: 230px minmax(0, 1fr) auto;
   }
   .sidebar {
     padding-left: 12px;
