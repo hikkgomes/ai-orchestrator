@@ -1361,3 +1361,36 @@ def test_zero_change_task_integrates_without_touching_dirty_source(tmp_path, rep
         finally:
             await controller.close()
     run(scenario())
+
+
+def test_review_with_findings_routes_to_implementer_even_when_files_omitted(tmp_path, repository):
+    reviews = [0]
+    async def implement(spec, request, kwargs, count):
+        (request.cwd / "a.txt").write_text(f"v{count}\n")
+        (request.cwd / "b.txt").write_text(f"v{count}\n")
+    async def review(spec, request, kwargs):
+        reviews[0] += 1
+        if reviews[0] == 1:
+            return ProviderResult(spec.provider, "test", "rev-1", "Fix a.txt", {
+                "verdict": "changes_requested", "summary": "Fix a.txt",
+                "findings": ["a.txt needs v2"], "reviewed_files": ["a.txt"], "limitations": [],
+            }, 0)
+        return ProviderResult(spec.provider, "test", "rev-1", "Approved", {
+            "verdict": "approved", "summary": "All good",
+            "findings": [], "reviewed_files": ["a.txt", "b.txt"], "limitations": [],
+        }, 0)
+    async def coordinate(spec, request, kwargs):
+        data = {"message": "Fix a.txt", "action": "continue", "implementer": None, "planner": None, "reviewers": [], "models": []}
+        return ProviderResult(spec.provider, "test", "coord-1", json.dumps(data), data, 0)
+    async def scenario():
+        worker = Worker(implementer=implement, reviewer=review, coordinator=coordinate)
+        controller, project = await setup(tmp_path, repository, worker)
+        try:
+            task = await controller.start_task(project["id"], "Update files", _delivery="apply")
+            await controller.wait_idle()
+            done = controller.task(task["id"])
+            assert done["status"] == "integrated", done["error"]
+            assert (repository / "a.txt").read_text() == "v2\n"
+        finally:
+            await controller.close()
+    run(scenario())

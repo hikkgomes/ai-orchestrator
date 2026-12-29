@@ -1401,6 +1401,19 @@ class Controller:
             sessions = {k: v for k, v in (task.get("sessions") or {}).items() if not k.startswith("reviewer:")}
             if sessions != (task.get("sessions") or {}):
                 self.store.update_task(task_id, sessions=sessions)
+            if task["unit_index"] < len(units):
+                latest_review = self.store.one(
+                    "SELECT details_json FROM receipts WHERE task_id=? AND unit_index=? AND kind='review' ORDER BY id DESC LIMIT 1",
+                    (task_id, task["unit_index"]),
+                )
+                details = (latest_review or {}).get("details") or {}
+                if details.get("findings"):
+                    unit = units[task["unit_index"]]
+                    summary = details.get("summary") or ""
+                    findings = "\n".join(f"- {item}" for item in details["findings"])
+                    unit["pending_candidate"] = None
+                    unit["feedback"] = "\n\n".join(filter(None, [summary, "Review findings to fix:\n" + findings]))
+                    self.store.update_task(task_id, units=units)
         handle = self._retry_handles.pop(task_id, None)
         if handle:
             handle.cancel()
@@ -2753,12 +2766,12 @@ class Controller:
                                 self._save_session(task_id, key, reviewed.session_id)
                                 review = reviewed.data
                                 missing = sorted(set(expected.files) - set(review["reviewed_files"]))
-                                if missing:
-                                    verdict = "blocked"
-                                elif review["findings"]:
-                                    # Concrete code findings always go straight back to the implementer
-                                    # rather than halting the task on separate environment limitations.
+                                if review["findings"] or review["verdict"] == "changes_requested":
+                                    # Concrete code findings or changes_requested always go straight back
+                                    # to the implementer rather than halting on omitted filenames or env limits.
                                     verdict = "changes_requested"
+                                elif missing:
+                                    verdict = "blocked"
                                 elif review["limitations"]:
                                     verdict = "blocked"
                                 else:
