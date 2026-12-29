@@ -77,7 +77,7 @@ DISCUSSION_SCHEMA = {
         "quality_preserved": {"type": "boolean", "description": "For quota fallback only: true when the replacement preserves the required quality and model strengths, with reasons in message."},
         "independent_review": {"type": "boolean", "description": "Request a fresh adversarial review without the planner's conversation."},
         "allow_subagents": {"type": "boolean", "description": "Permit native subagents for the remaining implementation when useful."},
-        "action": {"type": "string", "enum": ["continue", "replan", "reroute", "wait", "ask_user"]},
+        "action": {"type": "string", "enum": ["accept", "continue", "replan", "reroute", "wait", "ask_user"]},
         "implementer": {"type": ["string", "null"], "enum": ["agy", "codex", "claude", None]},
         "planner": {"type": ["string", "null"], "enum": ["agy", "codex", "claude", None]},
         "reviewers": {"type": "array", "items": {"type": "string", "enum": ["agy", "codex", "claude"]}},
@@ -1471,7 +1471,7 @@ class Controller:
                 receipts = self.store.all("SELECT * FROM receipts WHERE task_id=? AND unit_index=? AND fingerprint=? AND id>?",
                                           (task_id, index, unit["fingerprint"], unit.get("recovery_receipt", 0)))
                 for reviewer in unit["required_reviewers"]:
-                    if not any(r["kind"] == "review" and r["provider"] == reviewer and r["status"] == "approved" and not r["details"].get("findings") for r in receipts):
+                    if not any(r["kind"] == "review" and r["provider"] == reviewer and r["status"] == "approved" and (not r["details"].get("findings") or r["details"].get("coordinator_accepted")) for r in receipts):
                         raise ControllerError(f"Increment {index + 1} lacks its required {reviewer} review receipt.")
                 for check in unit["checks"]:
                     if not any(r["kind"] == "validation" and r["status"] == "passed" and all(r["details"].get(key) == value for key, value in check.items()) for r in receipts):
@@ -2799,21 +2799,32 @@ class Controller:
                                 except WorkspaceError as error:
                                     self.store.event("evidence.invalidated", task_id=task_id, data={"fingerprint": expected.fingerprint, "reason": str(error)})
                                     raise
-                                if verdict == "blocked" and (review["limitations"] or missing) and task["conversation_id"]:
+                                if verdict != "approved" and task["conversation_id"]:
                                     rerouted_reviewer_only = False
                                     decision = None
                                     try:
                                         self._state(task_id, "discussing")
-                                        reason_parts = []
-                                        if missing:
-                                            reason_parts.append(f"{len(missing)} changed file(s) were omitted from reviewed_files: " + encode(missing[:25]))
-                                        if review["limitations"]:
-                                            reason_parts.append("limitations: " + encode(review["limitations"]))
+                                        review_payload = {
+                                            "reviewer": reviewer,
+                                            "verdict": review["verdict"],
+                                            "summary": review["summary"],
+                                            "findings": review["findings"],
+                                            "limitations": review["limitations"],
+                                            "omitted_files_count": len(missing),
+                                            "omitted_files_sample": missing[:25],
+                                        }
                                         decision = await self._consult(
                                             task, unit,
-                                            f"Reviewer {reviewer} reported no remaining code findings, but " + "; ".join(reason_parts),
+                                            f"Independent review from {reviewer}:\n" + encode(review_payload),
                                             cancel,
-                                            purpose="Decide whether the review is substantively complete (for example bulk deletions or separate host/environment boundaries -> choose continue) or genuinely missing required local code review (choose reroute, or ask_user/wait only if user input is essential).",
+                                            purpose=(
+                                                "A reviewer's word is advisory evidence, NOT law. You are the orchestrator. "
+                                                "Evaluate every finding, limitation and omitted-file note against the user's goal, scope and engineering judgement. "
+                                                "Choose action='accept' to accept this increment and proceed to commit/integration if the candidate is sound (for example if remaining items are nitpicks, out-of-scope, bulk-deletion filenames, or separate host/environment boundaries). "
+                                                "Choose action='continue' with your exact, curated fix instructions in message if specific findings are worth fixing — Relay will send them straight to the builder automatically. "
+                                                "Choose action='reroute' or 'replan' if the route or plan needs adjustment. "
+                                                "NEVER choose ask_user or wait just to ask the user whether to fix review findings or resume; decide yourself unless genuine user authority or missing external information is required."
+                                            ),
                                         )
                                         assert_unchanged(root, expected)
                                     except (WorkspaceError, asyncio.CancelledError):
@@ -2821,9 +2832,12 @@ class Controller:
                                     except Exception:
                                         decision = None
                                     if decision:
-                                        if decision["action"] == "continue":
+                                        accept_as_is = decision["action"] == "accept" or (
+                                            decision["action"] == "continue" and verdict == "blocked" and not review["findings"]
+                                        )
+                                        if accept_as_is:
                                             verdict = "approved"
-                                            self.store.receipt(task_id, index, "review", "approved", provider=reviewer, fingerprint=expected.fingerprint, details={**review, "limitations_accepted_by_coordinator": decision["message"], "model": reviewed.model, "session_id": reviewed.session_id, "session_key": key, "steering_version": steering_version, "dissect": reviewed.review_evidence})
+                                            self.store.receipt(task_id, index, "review", "approved", provider=reviewer, fingerprint=expected.fingerprint, details={**review, "coordinator_accepted": decision["message"], "model": reviewed.model, "session_id": reviewed.session_id, "session_key": key, "steering_version": steering_version, "dissect": reviewed.review_evidence})
                                         elif decision["action"] in {"ask_user", "wait"}:
                                             self.store.update_task(task_id, pending_action={"kind": "input" if decision["action"] == "ask_user" else "wait", "provider": task["config"]["roles"]["coordinator"], "reason": decision["message"], "retry_at": None})
                                             raise ControllerError(decision["message"])
@@ -2832,11 +2846,14 @@ class Controller:
                                                 old_impl = unit.get("implementer")
                                                 self._change_route(task, unit, decision)
                                                 rerouted_reviewer_only = not decision.get("implementer") or unit.get("implementer") == old_impl
+                                            if decision["action"] == "replan":
+                                                unit.pop("plan", None)
+                                                unit["plan_feedback"] = decision["message"]
                                             if rerouted_reviewer_only:
                                                 verdict = "approved"
                                                 break
                                             verdict = "changes_requested"
-                                            feedbacks.append(decision["message"])
+                                            feedbacks.append(decision["message"] or _reply(reviewed))
                                             unit["reply_to"] = {"provider": reviewer, "role": "reviewer"}
                                 if verdict == "blocked":
                                     if missing and not review["limitations"]:

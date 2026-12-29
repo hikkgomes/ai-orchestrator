@@ -1394,3 +1394,34 @@ def test_review_with_findings_routes_to_implementer_even_when_files_omitted(tmp_
         finally:
             await controller.close()
     run(scenario())
+
+
+def test_neon_triages_review_findings_and_can_accept_without_blocking(tmp_path, repository):
+    implement_calls = [0]
+    async def implement(spec, request, kwargs, count):
+        implement_calls[0] += 1
+        (request.cwd / "feature.txt").write_text("shipped\n")
+    async def review(spec, request, kwargs):
+        return ProviderResult(spec.provider, "test", "rev-1", "Pedantic nitpick", {
+            "verdict": "changes_requested", "summary": "Minor style nitpick",
+            "findings": ["Rename local variable"], "reviewed_files": ["feature.txt"], "limitations": [],
+        }, 0)
+    async def coordinate(spec, request, kwargs):
+        if request.schema and "action" in request.schema.get("properties", {}) and "accept" in request.schema["properties"]["action"]["enum"]:
+            data = {"message": "Nitpick is out of scope; ship as-is.", "action": "accept", "implementer": None, "planner": None, "reviewers": [], "models": []}
+            return ProviderResult(spec.provider, "test", "coord-1", json.dumps(data), data, 0)
+        return ProviderResult(spec.provider, "test", "coord-1", "Done.", None, 0)
+    async def scenario():
+        worker = Worker(implementer=implement, reviewer=review, coordinator=coordinate)
+        controller, project = await setup(tmp_path, repository, worker)
+        try:
+            chat = controller.create_conversation(project["id"])
+            task = await controller.start_task(project["id"], "Ship feature", conversation_id=chat["id"], _delivery="apply")
+            await controller.wait_idle()
+            done = controller.task(task["id"])
+            assert done["status"] == "integrated", done["error"]
+            assert implement_calls[0] == 1
+            assert (repository / "feature.txt").read_text() == "shipped\n"
+        finally:
+            await controller.close()
+    run(scenario())
