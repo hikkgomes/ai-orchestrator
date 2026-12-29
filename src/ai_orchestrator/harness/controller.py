@@ -2766,6 +2766,23 @@ class Controller:
                                 self._save_session(task_id, key, reviewed.session_id)
                                 review = reviewed.data
                                 missing = sorted(set(expected.files) - set(review["reviewed_files"]))
+                                if not review["findings"] and review["verdict"] == "approved" and missing and reviewed.session_id and not cancel.is_set():
+                                    # Ask the reviewer once in the same session to cover or list omitted paths
+                                    # before treating a large diff's omitted filenames as a hard blocker.
+                                    followup = (
+                                        f"You approved this candidate, but {len(missing)} changed file(s) were omitted from reviewed_files: "
+                                        + encode(missing[:60])
+                                        + (f" (plus {len(missing) - 60} more)" if len(missing) > 60 else "")
+                                        + "\nInspect any files you have not yet checked and return your updated review including every changed path you verified in reviewed_files."
+                                    )
+                                    try:
+                                        reviewed = await self._invoke(reviewer, reviewer_config, ProviderRequest(prompt=followup, cwd=root, role="reviewer", session_id=reviewed.session_id, schema=REVIEW_SCHEMA), cancel, task_id=task_id, conversation_id=task["conversation_id"], session_key=key, review_evidence=review_evidence)
+                                        self._save_session(task_id, key, reviewed.session_id)
+                                        review = reviewed.data
+                                        missing = sorted(set(expected.files) - set(review["reviewed_files"]))
+                                    except BaseException:
+                                        if cancel.is_set():
+                                            raise
                                 if review["findings"] or review["verdict"] == "changes_requested":
                                     # Concrete code findings or changes_requested always go straight back
                                     # to the implementer rather than halting on omitted filenames or env limits.
@@ -2782,16 +2799,21 @@ class Controller:
                                 except WorkspaceError as error:
                                     self.store.event("evidence.invalidated", task_id=task_id, data={"fingerprint": expected.fingerprint, "reason": str(error)})
                                     raise
-                                if verdict == "blocked" and not missing and review["limitations"] and task["conversation_id"]:
+                                if verdict == "blocked" and (review["limitations"] or missing) and task["conversation_id"]:
                                     rerouted_reviewer_only = False
                                     decision = None
                                     try:
                                         self._state(task_id, "discussing")
+                                        reason_parts = []
+                                        if missing:
+                                            reason_parts.append(f"{len(missing)} changed file(s) were omitted from reviewed_files: " + encode(missing[:25]))
+                                        if review["limitations"]:
+                                            reason_parts.append("limitations: " + encode(review["limitations"]))
                                         decision = await self._consult(
                                             task, unit,
-                                            f"Reviewer {reviewer} inspected all changed files with no remaining code findings, but noted limitations: " + encode(review["limitations"]),
+                                            f"Reviewer {reviewer} reported no remaining code findings, but " + "; ".join(reason_parts),
                                             cancel,
-                                            purpose="Decide whether these limitations are separate host/environment/acceptance boundaries (choose continue so work proceeds) or genuine missing local code review (choose ask_user/wait or reroute).",
+                                            purpose="Decide whether the review is substantively complete (for example bulk deletions or separate host/environment boundaries -> choose continue) or genuinely missing required local code review (choose reroute, or ask_user/wait only if user input is essential).",
                                         )
                                         assert_unchanged(root, expected)
                                     except (WorkspaceError, asyncio.CancelledError):
@@ -2817,7 +2839,10 @@ class Controller:
                                             feedbacks.append(decision["message"])
                                             unit["reply_to"] = {"provider": reviewer, "role": "reviewer"}
                                 if verdict == "blocked":
-                                    raise ControllerError(f"Required {reviewer} review is blocked: " + "; ".join(review["limitations"] + missing or [_reply(reviewed)]))
+                                    if missing and not review["limitations"]:
+                                        shown = ", ".join(missing[:5]) + (f" (+{len(missing) - 5} more)" if len(missing) > 5 else "")
+                                        raise ControllerError(f"Required {reviewer} review omitted {len(missing)} changed file(s): {shown}")
+                                    raise ControllerError(f"Required {reviewer} review is blocked: " + "; ".join(review["limitations"] + missing[:5] or [_reply(reviewed)]))
                                 if verdict != "approved" and not feedbacks:
                                     feedbacks.append(_reply(reviewed))
                                     unit["reply_to"] = {"provider": reviewer, "role": "reviewer"}
