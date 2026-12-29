@@ -158,7 +158,7 @@ async def test_failed_refresh_keeps_last_catalogue_explicitly_stale(tmp_path):
 @pytest.mark.asyncio
 async def test_client_or_profile_change_discards_old_account_choices(tmp_path, monkeypatch):
     home = tmp_path / "home"
-    marker = home / "Library/Application Support/Claude/.claude-profiles-id"
+    marker = home / ".config/claude-account-routing/env.sh"
     marker.parent.mkdir(parents=True)
     marker.write_text("1")
     monkeypatch.setattr(Path, "home", lambda: home)

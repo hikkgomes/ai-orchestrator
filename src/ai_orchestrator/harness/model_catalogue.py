@@ -270,7 +270,7 @@ def client_signature(provider: str, spec: dict) -> str:
     home = Path.home()
     locations = {
         "codex": [home / ".codex/auth.json", home / ".codex/config.toml"],
-        "claude": [home / ".claude/.credentials.json", home / "Library/Application Support/Claude/.claude-profiles-id"],
+        "claude": [home / ".claude/.credentials.json", home / ".config/claude-account-routing/env.sh"],
         "agy": [home / ".gemini/google_accounts.json", home / ".gemini/oauth_creds.json", home / ".gemini/antigravity-cli/settings.json"],
     }.get(provider, [])
     if provider == "claude":
