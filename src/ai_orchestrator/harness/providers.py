@@ -218,6 +218,12 @@ def build_command(spec: ProviderSpec, request: ProviderRequest, schema_path: Pat
         prompt += "\n\nAnswer from the supplied snapshot only. Do not call tools."
     elif advisory:
         prompt += "\n\nPlan from the supplied brief only. Do not explore repositories, run tools or delegate. If a specific fact is missing, return discuss and ask Neon for it."
+    elif request.role == "coordinator" and spec.provider == "agy":
+        prompt += (
+            "\n\nDelegate tracked project code edits to task workers in isolated worktrees. "
+            "Use inspection commands (such as git status -sb, git log -n 15 --oneline, git diff) to read state, "
+            "and run explicit user-requested housekeeping, temp-file/Docker cleanup, disk checks, or Git remote commands directly yourself."
+        )
     elif readonly:
         prompt += "\n\nRead-only: inspect and run permitted checks without editing files."
 
@@ -297,7 +303,7 @@ def build_command(spec: ProviderSpec, request: ProviderRequest, schema_path: Pat
         args += ["--sandbox", "--disable-slash-commands"]
     else:
         args.append("--dangerously-skip-permissions")
-        if readonly:
+        if readonly and request.role != "coordinator":
             if isolated_review:
                 prompt += "\n\nInspect and verify in this isolated task workspace. Do not change implementation files."
             else:
