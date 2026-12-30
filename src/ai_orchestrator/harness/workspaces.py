@@ -104,19 +104,21 @@ class Candidate:
     files: tuple[str, ...]
 
 
-def candidate(root: Path) -> Candidate:
+def candidate(root: Path, baseline: str | None = None) -> Candidate:
     head = git(root, "rev-parse", "HEAD").decode().strip()
-    tracked = git(root, "diff", "--name-only", "-z", "HEAD", "--").decode().split("\0")
+    tracked = git(root, "diff", "--name-only", "-z", baseline or "HEAD", "--").decode().split("\0")
     untracked = git(root, "ls-files", "--others", "--exclude-standard", "-z").decode().split("\0")
     paths = tuple(sorted(set(p for p in tracked + untracked if p)))
+    working_tracked = git(root, "diff", "--name-only", "-z", "HEAD", "--").decode().split("\0") if baseline and baseline != head else tracked
+    working_paths = tuple(sorted(set(p for p in working_tracked + untracked if p)))
     descriptor, index_name = tempfile.mkstemp(prefix="harness-index-")
     os.close(descriptor)
     os.unlink(index_name)
     env = dict(os.environ, GIT_INDEX_FILE=index_name)
     try:
         git(root, "read-tree", "HEAD", env=env)
-        if paths:
-            git(root, "add", "--", *paths, env=env)
+        if working_paths:
+            git(root, "add", "--", *working_paths, env=env)
         tree = git(root, "write-tree", env=env).decode().strip()
     finally:
         Path(index_name).unlink(missing_ok=True)
@@ -139,32 +141,34 @@ def _task_head(root: Path, common_dir: str, branch: str) -> str:
 
 
 def check_task_history(root: Path, common_dir: str, branch: str, baseline: str, *,
-                       after_worker: bool = False) -> dict | None:
-    """Only unwind local commits observed during an implementation turn we started."""
+                       after_worker: bool = False, allow_worker_commits: bool = True) -> dict | None:
+    """Verify the task branch stayed intact; allow clean forward worker commits."""
     head = _task_head(root, common_dir, branch)
     if head == baseline:
         return None
-    if not after_worker:
-        raise TaskHistoryError("The task branch changed outside the worker's turn. Check which changes to keep before resuming.")
-
-    # A reset, merge, checkout or rewritten parent is not an ordinary worker
-    # commit, even if the new tip happens to descend from the expected one.
+    # Verify baseline is an ancestor of HEAD and no merges/rewrites occurred.
     history = git(root, "rev-list", "--parents", "--first-parent", baseline + ".." + head).decode().splitlines()
-    log = git(root, "reflog", "show", "-n", str(len(history) + 1), "--format=%H %gs", "HEAD").decode().splitlines()
     commits = [line.split()[0] for line in history]
-    if (not commits or commits[0] != head or len(log) != len(commits) + 1
-            or log[-1].split()[0] != baseline
-            or any(line != child + " " + parent or not entry.startswith(child + " commit:")
-                   for line, entry, child, parent in zip(history, log, commits, commits[1:] + [baseline]))):
+    expected_parents = commits[1:] + [baseline]
+    if (not commits or commits[0] != head
+            or any(line != child + " " + parent for line, child, parent in zip(history, commits, expected_parents))):
         raise TaskHistoryError("Git history was rewritten or merged. Check the task branch before resuming.")
     ref = "refs/heads/" + branch
     backups = "refs/relay/recovery/" + branch + "/"
-    backup = backups + head
     refs = git(root, "for-each-ref", "--contains", commits[-1], "--format=%(refname)").decode().splitlines()
     if [name for name in refs if not name.startswith(backups)] != [ref]:
         raise TaskHistoryError("The worker's commits are shared. Check which version to keep before resuming.")
     if git(root, "ls-files", "--unmerged"):
         raise TaskHistoryError("Resolve the remaining file conflicts in the task checkout before resuming.")
+    if allow_worker_commits:
+        return None
+    if not after_worker:
+        raise TaskHistoryError("The task branch changed outside the worker's turn. Check which changes to keep before resuming.")
+    log = git(root, "reflog", "show", "-n", str(len(history) + 1), "--format=%H %gs", "HEAD").decode().splitlines()
+    if (len(log) != len(commits) + 1 or log[-1].split()[0] != baseline
+            or any(not entry.startswith(child + " commit:") for entry, child in zip(log, commits))):
+        raise TaskHistoryError("Git history was rewritten or merged. Check the task branch before resuming.")
+    backup = backups + head
 
     # Back up the entire chain and compare-and-swap only the named task ref
     # in one transaction. Never reset files, replace the index or move HEAD
