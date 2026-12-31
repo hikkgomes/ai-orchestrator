@@ -60,9 +60,9 @@ REVIEW_SCHEMA = {
         "verdict": {"type": "string", "enum": ["approved", "changes_requested", "discuss", "blocked"]},
         "summary": {"type": "string", "description": "Your complete original reply. Include the reasoning for your conclusion and any questions or disagreement. It is forwarded verbatim."},
         "findings": {"type": "array", "items": {"type": "string"}, "description": "Unresolved defects or unmet requirements needing implementation changes. Use an empty array when none exist; positive observations and out-of-scope suggestions belong in summary."},
-        "reviewed_files": {"type": "array", "items": {"type": "string"}, "description": "Repository-relative paths of changed files actually inspected, plus any supporting files inspected."},
+        "reviewed_files": {"type": "array", "items": {"type": "string"}, "description": "Optional list of key files inspected (may be empty)."},
         "limitations": {"type": "array", "items": {"type": "string"}, "description": "Missing access or evidence that prevents the required local code review. Use an empty array when review is complete. Controller-owned checks, read-only review and unrequested production certification are normal scope boundaries, not missing evidence."},
-    }, "required": ["verdict", "summary", "findings", "limitations"],
+    }, "required": ["verdict", "summary", "findings", "reviewed_files", "limitations"],
 }
 PLAN_SCHEMA = {
     "type": "object", "additionalProperties": False,
