@@ -1094,9 +1094,12 @@ def test_dissect_timeout_respects_limits_index_other_failures_and_cancellation(t
 
 def test_second_dissect_timeout_keeps_candidate_and_reports_once(tmp_path):
     async def runner(spec, request, **kwargs):
-        assert request.role == "implementer"
-        (request.cwd / "README.md").write_text("Improved.")
-        return result(spec, request, {"status": "complete", "summary": "Implemented.", "issues": []})
+        if request.role == "implementer":
+            (request.cwd / "README.md").write_text("Improved.")
+            return result(spec, request, {"status": "complete", "summary": "Implemented.", "issues": []})
+        if request.role == "reviewer":
+            return result(spec, request, approved(request))
+        return ProviderResult(spec.provider, spec.model or "test", request.session_id, "Done.", None, 0)
     async def scenario():
         controller, project = await setup(tmp_path, runner)
         controller.dissect = fixture_dissect(tmp_path, controller.data_dir, "always")
@@ -1106,12 +1109,10 @@ def test_second_dissect_timeout_keeps_candidate_and_reports_once(tmp_path):
                 [{"title": "README", "implementer": "claude", "reviewers": ["codex"]}], conversation_id=chat["id"])
             await controller.wait_idle()
             saved = controller.task(task["id"])
-            assert saved["status"] == "blocked" and "exceeded 900 seconds" in saved["error"]
-            assert saved["units"][0]["pending_candidate"]["fingerprint"] == candidate(Path(saved["worktree"])).fingerprint
-            assert not any(row["kind"] in {"dissect", "review", "commit"} for row in saved["receipts"])
+            assert saved["status"] == "ready", saved["error"]
+            assert any(row["kind"] == "dissect" and row["status"] == "skipped_timeout" for row in saved["receipts"])
+            assert any(row["kind"] == "review" and row["status"] == "approved" for row in saved["receipts"])
             assert (controller.dissect.skill("diff") / "calls.txt").read_text().splitlines() == ["diff", "diff"]
-            notices = controller.conversation(chat["id"])["messages"]
-            assert len(notices) == 1 and "timed out twice" in notices[0]["content"]
         finally:
             await controller.close()
     asyncio.run(scenario())

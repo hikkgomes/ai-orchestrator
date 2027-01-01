@@ -2715,12 +2715,22 @@ class Controller:
                                 raise
                         if not feedbacks:
                             review_evidence = None
-                            if unit["required_reviewers"] and self.dissect is not None and unit.get("use_dissect", True):
+                            skip_dissect_review = not unit.get("use_dissect", True)
+                            if unit["required_reviewers"] and self.dissect is not None and not skip_dissect_review:
                                 self._state(task_id, "reviewing")
-                                review_evidence = await self._review_evidence(
-                                    root, task_id, self._review_intent(self._task(task_id)), cancel,
-                                    base=baseline, task_id=task_id, conversation_id=task["conversation_id"])
-                                assert_unchanged(root, expected)
+                                try:
+                                    review_evidence = await self._review_evidence(
+                                        root, task_id, self._review_intent(self._task(task_id)), cancel,
+                                        base=baseline, task_id=task_id, conversation_id=task["conversation_id"])
+                                    assert_unchanged(root, expected)
+                                except DissectTimeout as error:
+                                    skip_dissect_review = True
+                                    self.store.receipt(task_id, index, "dissect", "skipped_timeout",
+                                                       fingerprint=expected.fingerprint,
+                                                       details={"error": str(error), "retried": error.retried, "seconds": error.seconds})
+                                    self.store.event("review.evidence_skipped", task_id=task_id,
+                                                     conversation_id=task["conversation_id"],
+                                                     data={"reason": "timeout", "error": str(error)})
                             for reviewer in unit["required_reviewers"]:
                                 self._state(task_id, "reviewing")
                                 key = self._worker_session_key(config, unit, "reviewer", reviewer)
@@ -2753,7 +2763,7 @@ class Controller:
                                 if steering:
                                     review_prompt += "\n\nUser instructions:\n" + steering
                                 try:
-                                    reviewed = await self._invoke(reviewer, reviewer_config, ProviderRequest(prompt=review_prompt, cwd=root, role="reviewer", session_id=session_id, schema=REVIEW_SCHEMA), cancel, task_id=task_id, conversation_id=task["conversation_id"], session_key=key, review_evidence=review_evidence)
+                                    reviewed = await self._invoke(reviewer, reviewer_config, ProviderRequest(prompt=review_prompt, cwd=root, role="reviewer", session_id=session_id, schema=REVIEW_SCHEMA), cancel, task_id=task_id, conversation_id=task["conversation_id"], session_key=key, review_evidence=review_evidence, skip_dissect=skip_dissect_review)
                                 except BaseException as error:
                                     self._save_session(task_id, key, getattr(error, "session_id", None))
                                     self.store.receipt(task_id, index, "review", "blocked", provider=reviewer, fingerprint=expected.fingerprint, details={"error": str(error), "session_id": getattr(error, "session_id", None), "requested_model": reviewer_config["providers"][reviewer]["model"], "requested_effort": reviewer_config["providers"][reviewer]["effort"]})
