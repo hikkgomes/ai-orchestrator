@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,22 +26,58 @@ class DissectError(RuntimeError):
 
 
 class DissectTimeout(DissectError):
-    def __init__(self, detail: str, seconds: float, retried: bool):
+    def __init__(self, detail: str, seconds: float = 0, retried: bool = False):
         super().__init__(detail)
         self.seconds = seconds
         self.retried = retried
 
 
-def _uses_default_timeout(root: Path) -> bool:
-    # Even a project limit equal to the current default is an explicit choice.
+def _parse_ps_time(value: str) -> float:
+    text = value.strip()
+    if not text:
+        return 0.0
+    days = 0.0
+    if "-" in text:
+        day_part, text = text.split("-", 1)
+        days = float(day_part)
+    parts = [float(p) for p in text.split(":")]
+    if len(parts) == 2:
+        return days * 86400 + parts[0] * 60 + parts[1]
+    if len(parts) == 3:
+        return days * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
+    return days * 86400 + parts[0]
+
+
+def _group_cpu_seconds(pgid: int) -> float | None:
+    """Sum cumulative CPU seconds across the Dissect process group."""
     try:
-        config = json.loads((root / ".ai-review" / "local.json").read_text(encoding="utf-8"))
-        limits = config.get("review_options", {}).get("analysis_limits", {})
-        return isinstance(limits, dict) and "context_timeout_seconds" not in limits
-    except FileNotFoundError:
-        return True
-    except (OSError, ValueError, AttributeError):
-        return False
+        result = subprocess.run(
+            ["ps", "-o", "time=", "-g", str(pgid)],
+            capture_output=True, text=True, timeout=5,
+        )
+        if result.returncode != 0:
+            return None
+        lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        if not lines:
+            return None
+        return sum(_parse_ps_time(line) for line in lines)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _dir_activity(root: Path) -> tuple[int, int]:
+    total_size = 0
+    latest_mtime = 0
+    try:
+        for entry in root.rglob("*"):
+            with contextlib.suppress(OSError):
+                st = entry.stat()
+                total_size += st.st_size
+                if st.st_mtime_ns > latest_mtime:
+                    latest_mtime = st.st_mtime_ns
+    except OSError:
+        pass
+    return total_size, latest_mtime
 
 
 def _digest(value: bytes) -> str:
@@ -132,8 +169,11 @@ class ReviewEvidence:
 
 
 class Dissect:
-    def __init__(self, data_dir: Path, skill_dirs: tuple[Path, ...] | None = None):
+    def __init__(self, data_dir: Path, skill_dirs: tuple[Path, ...] | None = None, *,
+                 stall_seconds: float | None = 180.0, stall_poll_seconds: float = 15.0):
         self.data_dir = data_dir
+        self.stall_seconds = stall_seconds
+        self.stall_poll_seconds = stall_poll_seconds
         home = Path.home()
         self.skill_dirs = skill_dirs if skill_dirs is not None else (
             home / ".agents" / "skills", home / ".codex" / "skills", home / ".claude" / "skills",
@@ -176,22 +216,8 @@ class Dissect:
             except (OSError, ValueError, DissectError):
                 cached = False
         if not cached:
-            try:
-                await self._build(skill, root, directory, intent, mode, resolved_base, cancel)
-            except DissectTimeout as error:
-                if cancel.is_set():
-                    raise asyncio.CancelledError
-                if error.seconds != 300 or not _uses_default_timeout(root):
-                    raise
-                # Retry only the local builder, with a new private output and
-                # the same candidate. Never replay a worker or accept a partial report.
-                assert_unchanged(root, before)
-                if _index(root) != index or _installation(skill) != installation:
-                    raise DissectError("The Git index or Dissect installation changed before review. Collect fresh evidence.")
-                retry_seconds = 900
-                if on_retry:
-                    on_retry(retry_seconds)
-                await self._build(skill, root, directory, intent, mode, resolved_base, cancel, timeout=retry_seconds)
+            await self._build(skill, root, directory, intent, mode, resolved_base, cancel,
+                              stall_seconds=self.stall_seconds, stall_poll_seconds=self.stall_poll_seconds)
             raw = path.read_bytes()
             payload = self._validate(raw, mode, before, resolved_base)
             assert_unchanged(root, before)
@@ -237,7 +263,8 @@ class Dissect:
 
     @staticmethod
     async def _build(skill: Path, root: Path, directory: Path, intent: str,
-                     mode: str, base: str, cancel: asyncio.Event, *, timeout: int | None = None) -> None:
+                     mode: str, base: str, cancel: asyncio.Event, *,
+                     stall_seconds: float | None = 180.0, stall_poll_seconds: float = 15.0) -> None:
         if cancel.is_set():
             raise asyncio.CancelledError
         # The core context builder already performs the deterministic scans.
@@ -252,8 +279,6 @@ class Dissect:
             args = [sys.executable, str(skill / "scripts" / "build_review_context.py"),
                     "--root", str(root), "--mode", mode, "--base", base,
                     "--intent-file", str(intent_file), "--output", str(output)]
-            if timeout is not None:
-                args.extend(["--timeout", str(timeout)])
             # The supervisor monitors its immediate caller and stops its own
             # worker group when that caller exits, including cancellation.
             wrapper = "import os,subprocess,sys; sys.exit(subprocess.call(sys.argv[1:]+['--caller-pid',str(os.getpid())]))"
@@ -272,13 +297,33 @@ class Dissect:
             )
             wait = asyncio.create_task(process.communicate())
             cancelled = asyncio.create_task(cancel.wait())
-            outer_limit = float((timeout or 300) + 60)
+            # No wall-clock cap: a large change runs as long as it is making CPU
+            # or output progress. Only a genuinely stalled process group times out.
+            last_progress = time.monotonic()
+            last_cpu = await asyncio.to_thread(_group_cpu_seconds, process.pid)
+            last_io = _dir_activity(private)
             try:
-                done, _ = await asyncio.wait([wait, cancelled], timeout=outer_limit, return_when=asyncio.FIRST_COMPLETED)
-                if cancelled in done:
-                    raise asyncio.CancelledError
-                if not done:
-                    raise DissectTimeout(f"Dissect context construction exceeded {int(outer_limit)} seconds (outer guard).", outer_limit, timeout is not None)
+                while True:
+                    poll = stall_poll_seconds if stall_seconds and stall_seconds > 0 else None
+                    done, _ = await asyncio.wait([wait, cancelled], timeout=poll, return_when=asyncio.FIRST_COMPLETED)
+                    if cancelled in done:
+                        raise asyncio.CancelledError
+                    if wait in done:
+                        break
+                    if stall_seconds and stall_seconds > 0:
+                        cpu = await asyncio.to_thread(_group_cpu_seconds, process.pid)
+                        io_state = _dir_activity(private)
+                        if (cpu is not None and (last_cpu is None or cpu > last_cpu + 0.05)) or io_state != last_io:
+                            last_progress = time.monotonic()
+                            if cpu is not None:
+                                last_cpu = cpu
+                            last_io = io_state
+                        elif time.monotonic() - last_progress >= stall_seconds:
+                            raise DissectTimeout(
+                                f"Dissect stalled with no CPU or output progress for {int(stall_seconds)} seconds.",
+                                stall_seconds,
+                                False,
+                            )
                 _, stderr = wait.result()
                 if process.returncode or not output.is_file():
                     detail = stderr.decode(errors="replace").strip().splitlines()
@@ -290,7 +335,7 @@ class Dissect:
                         None,
                     )
                     if process.returncode == 124 and deadline:
-                        raise DissectTimeout(message, float(deadline[1]), timeout is not None)
+                        raise DissectTimeout(message, float(deadline[1]), False)
                     raise DissectError(message)
                 output.replace(directory / "context.json")
             finally:

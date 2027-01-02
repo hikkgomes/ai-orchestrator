@@ -1026,8 +1026,7 @@ def test_dissect_cache_binds_scope_revision_index_intent_and_skill(tmp_path):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("failure", [None, "once"])
-def test_dissect_prepares_once_for_multiple_reviewers_and_records_receipts(tmp_path, failure):
+def test_dissect_prepares_once_for_multiple_reviewers_and_records_receipts(tmp_path):
     reviews = []
     workers = []
     async def runner(spec, request, **kwargs):
@@ -1048,7 +1047,7 @@ def test_dissect_prepares_once_for_multiple_reviewers_and_records_receipts(tmp_p
         return result(spec, request, approved(request))
     async def scenario():
         controller, project = await setup(tmp_path, runner)
-        controller.dissect = fixture_dissect(tmp_path, controller.data_dir, failure)
+        controller.dissect = fixture_dissect(tmp_path, controller.data_dir, None)
         try:
             task = await controller.start_task(project["id"], "Update README as requested.",
                 [{"title": "README", "implementer": "claude", "reviewers": ["codex", "agy"]}])
@@ -1061,17 +1060,15 @@ def test_dissect_prepares_once_for_multiple_reviewers_and_records_receipts(tmp_p
             assert all(row["details"]["dissect"]["skill"] == "dissect-diff" for row in receipts)
             assert receipts[0]["details"]["dissect"]["sha256"] == receipts[1]["details"]["dissect"]["sha256"]
             assert len(workers) == 1
-            retries = controller.store.all("SELECT * FROM events WHERE task_id=? AND type='review.evidence_retry'", (task["id"],))
-            assert len(retries) == (1 if failure else 0)
-            assert (controller.dissect.skill("diff") / "calls.txt").read_text().splitlines() == ["diff"] * (2 if failure else 1)
+            assert (controller.dissect.skill("diff") / "calls.txt").read_text().splitlines() == ["diff"]
         finally:
             await controller.close()
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("failure", ["unrelated", "configured", "stage", "cancel"])
-def test_dissect_timeout_respects_limits_index_other_failures_and_cancellation(tmp_path, failure):
-    from ai_orchestrator.harness.dissect import DissectError
+@pytest.mark.parametrize("failure", ["unrelated", "configured"])
+def test_dissect_timeout_respects_limits_and_other_failures(tmp_path, failure):
+    from ai_orchestrator.harness.dissect import DissectError, DissectTimeout
     async def scenario():
         root = repo(tmp_path / "project")
         (root / "README.md").write_text("Updated.\n")
@@ -1082,17 +1079,14 @@ def test_dissect_timeout_respects_limits_index_other_failures_and_cancellation(t
             }))
         dissect = fixture_dissect(tmp_path, tmp_path / "data", failure)
         cancel = asyncio.Event()
-        with pytest.raises(asyncio.CancelledError if failure == "cancel" else DissectError) as raised:
-            await dissect.collect(root, "owner", "Review", cancel, base="HEAD",
-                                  on_retry=(lambda _: cancel.set()) if failure == "cancel" else None)
-        if failure == "stage":
-            assert "index" in str(raised.value)
+        with pytest.raises(DissectTimeout if failure == "configured" else DissectError):
+            await dissect.collect(root, "owner", "Review", cancel, base="HEAD")
         assert (dissect.skill("diff") / "calls.txt").read_text().splitlines() == ["diff"]
         assert not list((tmp_path / "data").rglob("context.json"))
     asyncio.run(scenario())
 
 
-def test_second_dissect_timeout_keeps_candidate_and_reports_once(tmp_path):
+def test_dissect_timeout_falls_back_to_direct_review(tmp_path):
     async def runner(spec, request, **kwargs):
         if request.role == "implementer":
             (request.cwd / "README.md").write_text("Improved.")
@@ -1112,9 +1106,27 @@ def test_second_dissect_timeout_keeps_candidate_and_reports_once(tmp_path):
             assert saved["status"] == "ready", saved["error"]
             assert any(row["kind"] == "dissect" and row["status"] == "skipped_timeout" for row in saved["receipts"])
             assert any(row["kind"] == "review" and row["status"] == "approved" for row in saved["receipts"])
-            assert (controller.dissect.skill("diff") / "calls.txt").read_text().splitlines() == ["diff", "diff"]
+            assert (controller.dissect.skill("diff") / "calls.txt").read_text().splitlines() == ["diff"]
         finally:
             await controller.close()
+    asyncio.run(scenario())
+
+
+def test_dissect_stall_detection_raises_timeout_and_stops_wedged_process(tmp_path):
+    from ai_orchestrator.harness.dissect import Dissect, DissectTimeout
+    async def scenario():
+        root = repo(tmp_path / "project")
+        (root / "README.md").write_text("Updated.\n")
+        skills = tmp_path / "skills"
+        skill = skills / "dissect-diff"
+        (skill / "reference").mkdir(parents=True)
+        (skill / "scripts").mkdir(parents=True)
+        (skill / "SKILL.md").write_text("# Dissect\n")
+        (skill / "reference/review-workflow.md").write_text("# Workflow\n")
+        (skill / "scripts/build_review_context.py").write_text("import time\ntime.sleep(30)\n")
+        dissect = Dissect(tmp_path / "data", (skills,), stall_seconds=0.4, stall_poll_seconds=0.1)
+        with pytest.raises(DissectTimeout, match="stalled with no CPU or output progress"):
+            await dissect.collect(root, "owner", "Review", asyncio.Event(), base="HEAD")
     asyncio.run(scenario())
 
 
